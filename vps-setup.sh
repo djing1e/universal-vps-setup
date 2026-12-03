@@ -781,6 +781,14 @@ do_ssh_setup() {
     fi
     vps_ssh_public_key "$AUTH_KEYS" || { echo 'SSH не изменён: ключ не подтверждён.'; return 1; }
 
+    # Socket activation can leave ssh.service idle and its runtime directory absent.
+    if [[ ! -e /run/sshd && ! -L /run/sshd ]]; then
+        if ! install -d -o root -g root -m 0755 /run/sshd; then
+            log "ОШИБКА: не удалось создать /run/sshd для проверки SSH."
+            return 1
+        fi
+    fi
+
     SSHD_CONFIG="/etc/ssh/sshd_config"
     local ssh_backup="${SSHD_CONFIG}.bak.$(date +%Y%m%d%H%M%S)"
     cp -a "$SSHD_CONFIG" "$ssh_backup" || return 1
