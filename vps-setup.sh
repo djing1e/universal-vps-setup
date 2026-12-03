@@ -11422,6 +11422,57 @@ EOF
 # =====================================================
 # 14.6 — XanMod-ядро (BBRv3) — opt-in, требует reboot
 # =====================================================
+kt_prepare_xanmod_repo() (
+    local codename="$1" keyring="$2" list="$3"
+    local fingerprint=D38D7D1DA1349567ADED882D86F7D09EE734E623
+    local work url repo
+    local -a network_options
+    work=$(mktemp -d /tmp/vps-xanmod.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    chmod 0755 "$work" || return 1
+    install -d -m 0700 "$work/gnupg" || return 1
+
+    for url in \
+        'https://dl.xanmod.org/archive.key' \
+        'https://gitlab.com/afrd.gpg' \
+        "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$fingerprint"
+    do
+        if curl -fsSL --connect-timeout 5 --max-time 20 "$url" -o "$work/key" &&
+           gpg --homedir "$work/gnupg" --batch --import "$work/key" &&
+           gpg --homedir "$work/gnupg" --batch --export "$fingerprint" > "$work/xanmod.gpg" &&
+           [[ -s "$work/xanmod.gpg" ]]; then
+            break
+        fi
+        rm -f "$work/xanmod.gpg"
+    done
+    if [[ ! -s "$work/xanmod.gpg" ]]; then
+        rn_error "Не удалось получить ключ XanMod с отпечатком $fingerprint."
+        return 1
+    fi
+    chmod 0644 "$work/xanmod.gpg" || return 1
+
+    for repo in https://deb.xanmod.org http://deb.xanmod.org https://mirrors.tuna.tsinghua.edu.cn/xanmod; do
+        network_options=()
+        [[ "$repo" != *tsinghua.edu.cn* ]] || network_options=(-o Acquire::ForceIPv4=true)
+        printf 'deb [arch=amd64 signed-by=%s] %s %s main\n' \
+            "$work/xanmod.gpg" "$repo" "$codename" > "$work/xanmod.list" || return 1
+
+        rn_info "Проверяю индекс XanMod: $repo ($codename)"
+        if apt-get "${network_options[@]}" \
+            -o Dir::Etc::sourcelist="$work/xanmod.list" -o Dir::Etc::sourceparts=- \
+            -o APT::Get::List-Cleanup=false -o APT::Update::Error-Mode=any \
+            -o Acquire::Retries=0 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update; then
+            install -d -m 0755 "$(dirname "$keyring")" "$(dirname "$list")" || return 1
+            install -m 0644 "$work/xanmod.gpg" "$keyring" || return 1
+            printf 'deb [arch=amd64 signed-by=%s] %s %s main\n' \
+                "$keyring" "$repo" "$codename" > "$list" || return 1
+            return 0
+        fi
+    done
+    rn_error "APT не смог получить подписанный индекс XanMod для '$codename'."
+    return 1
+)
+
 kt_install_xanmod() {
     echo ""
     log_section "Тюнинг: XanMod-ядро (BBRv3)"
@@ -11463,58 +11514,25 @@ kt_install_xanmod() {
         [[ "$_xm" == "y" ]] || { echo "Отменено."; return; }
     fi
 
-    apt install -y ca-certificates curl gnupg >/dev/null 2>&1 || true
+    if ! apt-get install -y ca-certificates curl gnupg; then
+        rn_error "Не удалось установить зависимости XanMod."
+        return 1
+    fi
     local keyring=/etc/apt/keyrings/xanmod-archive-keyring.gpg
     local list=/etc/apt/sources.list.d/xanmod-release.list
-    local fp="D38D7D1DA1349567ADED882D86F7D09EE734E623"
-    mkdir -p /etc/apt/keyrings
-
-    # ВАЖНО: чистим старый файл — gpg --dearmor ДОПИСЫВАЕТ ключ, иначе keyring задваивается.
-    rm -f "$keyring"
-    # ключ: сначала напрямую, при CF-блоке — через Ubuntu keyserver.
-    # Что бы ни сработало — сверяем ПОЛНЫЙ отпечаток (64-битный keyid подделать дёшево).
-    if ! curl -fsSL --connect-timeout 5 --max-time 20 https://dl.xanmod.org/archive.key 2>/dev/null \
-            | gpg --dearmor -o "$keyring" 2>/dev/null; then
-        rn_warn "dl.xanmod.org недоступен — пробую keyserver.ubuntu.com…"
-        rm -f "$keyring"
-        curl -fsSL --connect-timeout 5 --max-time 20 \
-            "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x${fp: -16}" 2>/dev/null \
-            | gpg --dearmor -o "$keyring" 2>/dev/null \
-            || { rn_error "Ключ XanMod недоступен ни напрямую, ни с keyserver"; return; }
-    fi
-    if ! gpg --show-keys --with-colons "$keyring" 2>/dev/null | awk -F: '/^fpr:/{print $10}' | grep -qx "$fp"; then
-        rn_error "Отпечаток ключа XanMod не совпал с $fp — отказываюсь использовать"
-        rm -f "$keyring"; return
-    fi
-    chmod 0644 "$keyring"
-
-    # Suite в репо XanMod = КОДИНЕЙМ дистрибутива (noble/bookworm/trixie/...), НЕ слово 'releases'.
-    # Проверяем наличие dists/<codename>/Release реальным запросом; если нет — fallback bookworm (LTS).
     local codename=""
-    [ -f /etc/os-release ] && codename="$(. /etc/os-release; echo "${VERSION_CODENAME:-}")"
-    [ -z "$codename" ] && command -v lsb_release >/dev/null 2>&1 && codename="$(lsb_release -sc 2>/dev/null)"
-    [ -z "$codename" ] && codename="bookworm"
-    local orig_codename="$codename"
-    if ! curl -fsSI --connect-timeout 5 --max-time 15 "http://deb.xanmod.org/dists/${codename}/Release" >/dev/null 2>&1; then
-        rn_warn "Кодинейм '$codename' в репо XanMod не найден — пробую 'bookworm' (LTS)"
-        codename="bookworm"
-        if ! curl -fsSI --connect-timeout 5 --max-time 15 "http://deb.xanmod.org/dists/bookworm/Release" >/dev/null 2>&1; then
-            if [ "$orig_codename" != "bookworm" ]; then
-                rn_warn "Репо XanMod недоступен (ни '$orig_codename', ни 'bookworm'). Вероятно блокировка deb.xanmod.org."
-            else
-                rn_warn "Репо XanMod недоступен ('bookworm'). Вероятно блокировка deb.xanmod.org."
-            fi
-            local _cc2; _cc2="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
-            rn_info "Это НЕ критично: BBR из стокового ядра уже работает (текущий: ${_cc2:-?}), нода полностью функциональна."
-            rn_info "XanMod (BBRv3) — опциональный бонус; без него весь остальной тюнинг применён."
-            rm -f "$list"; return
-        fi
+    local -a network_options=()
+    [ ! -f /etc/os-release ] || codename="$(. /etc/os-release; printf '%s' "${VERSION_CODENAME:-}")"
+    if [[ -z "$codename" ]] && command -v lsb_release >/dev/null 2>&1; then
+        codename="$(lsb_release -sc 2>/dev/null)"
     fi
-    rn_info "Suite репозитория XanMod: $codename"
-    echo "deb [signed-by=$keyring] http://deb.xanmod.org $codename main" > "$list"
-    if ! apt-get update -qq 2>/dev/null; then
-        rn_error "apt-get update по репо XanMod не прошёл (suite=$codename)"
-        rm -f "$list"; return
+    if [[ ! "$codename" =~ ^[a-z][a-z0-9-]*$ ]]; then
+        rn_error "Не удалось определить кодовое имя ОС для репозитория XanMod."
+        return 1
+    fi
+    kt_prepare_xanmod_repo "$codename" "$keyring" "$list" || return 1
+    if grep -Fq 'https://mirrors.tuna.tsinghua.edu.cn/xanmod' "$list"; then
+        network_options=(-o Acquire::ForceIPv4=true)
     fi
 
     # psABI → список кандидатов (деградация v3→v2→v1), lts-сборка (стабильная для прода)
@@ -11529,7 +11547,7 @@ kt_install_xanmod() {
     for p in $candidates; do
         apt-cache show "$p" >/dev/null 2>&1 || continue
         rn_info "Ставлю $p (надолго — собирает initramfs)…"
-        if DEBIAN_FRONTEND=noninteractive apt-get install -y "$p" >/dev/null 2>&1; then
+        if DEBIAN_FRONTEND=noninteractive apt-get "${network_options[@]}" install -y "$p"; then
             pkg="$p"; break
         else
             rn_warn "$p не встал — пробую следующую сборку"
