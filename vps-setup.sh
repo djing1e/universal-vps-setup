@@ -5694,6 +5694,8 @@ rn_haproxy_pair() {
 # ║            ру-трафик DIRECT) → bridge-ha → EXIT (мост 9998) → сеть  ║
 # ║  Схема 3:  клиент → ENTRY (haproxy) → gost mux/mTLS → EXIT → сеть   ║
 # ║            одна ENTRY может вести на несколько EXIT (по SNI)        ║
+# ║            обратный режим: EXIT сама подключается к ENTRY —         ║
+# ║            для EXIT, чей входной IP заблокирован из РФ              ║
 # ╚════════════════════════════════════════════════════════════════════╝
 # Запуск на КАЖДОЙ машине цепочки: bash haproxy-pair-setup.sh (от root).
 # Порядок: сначала дальняя нода (EXIT / RELAY), потом ENTRY.
@@ -5780,6 +5782,22 @@ ask_panel() {   # → PANEL_IP
     echo "  IP панели Remnawave — откуда она ходит на API ноды (2222)."
     echo "  Точный адрес: docker logs remnanode | grep 'Attempt to start XTLS' → (IP: ...)"
     ask_ip "IP панели" PANEL_IP
+}
+
+ask_mem() {   # <подпись> <переменная> <по умолчанию> — размер для MemoryMax: число + K/M/G
+    local label="$1" var="$2" def="$3" v
+    while true; do
+        read -rep "  $label [Enter = $def]: " v; v="${v:-$def}"; v="${v^^}"
+        if [[ "$v" =~ ^[0-9]+[KMG]$ ]]; then
+            local mb=${v%?}
+            case "$v" in *G) mb=$((mb * 1024)) ;; *K) mb=$((mb / 1024)) ;; esac
+            [ "$mb" -ge 32 ] && break
+            warn "Меньше 32M — gost не запустится"
+        else
+            warn "Нужно число с буквой: 64M, 512M, 1G (просто «4» = 4 байта)"
+        fi
+    done
+    printf -v "$var" '%s' "$v"
 }
 
 confirm() {
@@ -6379,8 +6397,24 @@ setup_exit_bridge() {
 #  ENTRY: на каждую EXIT N процессов gost-<loc>@<порт> (= N TLS-сессий с mux)
 #         на 127.0.0.1:10x41..; haproxy раскладывает клиентов по ним
 #         (send-proxy-v2 идёт внутри туннеля). Несколько EXIT — выбор по SNI.
+#
+#  Обратный режим (ТСПУ режет TCP к входному IP EXIT, ping при этом идёт):
+#  ENTRY: один gost-rev (relay+mtls, bind=true) на :8443.
+#  EXIT:  N процессов gost-rev@<порт> подключаются к ENTRY и открывают на её
+#         127.0.0.1:<порт> обратные порты → 127.0.0.1:443 на EXIT; gost-rev-acme → :80.
+#  haproxy на ENTRY тот же — ходит на те же 127.0.0.1:10x41.. портов.
 
 setup_gost_exit() {
+    echo ""
+    echo "  Направление туннеля:"
+    echo "  1) Прямое   — ENTRY подключается к этой EXIT (gost-сервер здесь)"
+    echo "  2) Обратное — эта EXIT подключается к ENTRY (если входной IP EXIT"
+    echo "                заблокирован из РФ: ping есть, TCP нет)"
+    read -rep "  Выбор [1]: " a
+    if [ "${a:-1}" = 2 ]; then setup_gost_exit_rev; else setup_gost_exit_fwd; fi
+}
+
+setup_gost_exit_fwd() {
     echo -e "\n${BLD}═══ EXIT (gost-сервер, туннель от ENTRY) ═══${RST}\n"
     echo "  Remnanode + Caddy/nginx ставятся отдельно (vps-setup.sh → 10 → 1)."
     echo "  xray должен слушать 443 на 0.0.0.0 или 127.0.0.1 — gost отдаёт туда."
@@ -6401,7 +6435,9 @@ setup_gost_exit() {
         [ -z "$pass" ] && pass=$(openssl rand -hex 16)
     fi
     [[ "$pass" =~ ^[A-Za-z0-9]+$ ]] || die "Пароль — только латиница и цифры (без PASS=, кавычек и т.п.)"
-    read -rep "  Лимит памяти gost [Enter = 3G]: " MEM; MEM="${MEM:-3G}"
+    local ram; ram=$(awk '/MemTotal/{print int($2/1048576+0.5)}' /proc/meminfo)
+    echo "  RAM этой машины: ~${ram} ГБ. Лимит gost — примерно половина RAM."
+    ask_mem "Лимит памяти gost" MEM "$([ "$ram" -ge 6 ] && echo 3G || echo 1G)"
     ask_panel
     ask_ssh
     confirm "gost-сервер ${TUN_IN}:${TUN_PORT} для: $ENTRY_IPS\nMemoryMax $MEM, перезапуск ${RESTART_HOURS}:30 UTC\nпанель $PANEL_IP, SSH $SSH_PORT (${SSH_ALLOW:-Anywhere})"
@@ -6432,6 +6468,7 @@ EOF
     systemctl daemon-reload
     systemctl enable "gost-tunnel@${TUN_PORT}" >/dev/null 2>&1
     systemctl restart "gost-tunnel@${TUN_PORT}"
+    exit_stop_rev
     drop_old_cron
     install_restart_timer gost-restart 30 "gost-tunnel@*.service"
 
@@ -6470,6 +6507,127 @@ EOF
     hr
 }
 
+exit_stop_rev() {   # снять обратные туннели (при переходе на прямой режим)
+    local u
+    for u in $(systemctl list-units --plain --no-legend --all 'gost-rev@*' 'gost-rev-acme*' 2>/dev/null | awk '{print $1}'); do
+        systemctl disable --now "$u" >/dev/null 2>&1
+    done
+}
+
+exit_stop_fwd() {   # снять gost-сервер (при переходе на обратный режим)
+    local u
+    for u in $(systemctl list-units --plain --no-legend --all 'gost-tunnel*' 2>/dev/null | awk '{print $1}'); do
+        systemctl disable --now "$u" >/dev/null 2>&1
+    done
+    systemctl disable --now gost-tunnel.service >/dev/null 2>&1
+}
+
+setup_gost_exit_rev() {
+    echo -e "\n${BLD}═══ EXIT (обратный туннель: эта машина → ENTRY) ═══${RST}\n"
+    echo "  Сначала добавь эту EXIT на ENTRY в обратном режиме — ENTRY покажет"
+    echo "  адрес, пароль и порты, которые нужно ввести здесь."
+    echo "  xray должен слушать 443 на 0.0.0.0 или 127.0.0.1."
+    echo ""
+    echo "  Адреса ЭТОЙ машины:"; show_ips; echo ""
+    local entry pass base n acme src mem
+    ask_ip "Адрес ENTRY (где слушает gost-rev)" entry
+    while true; do
+        read -rep "  Пароль (как показала ENTRY): " pass
+        [[ "$pass" =~ ^[A-Za-z0-9]+$ ]] && break
+        warn "Только сам пароль: латиница и цифры"
+    done
+    read -rep "  Первый порт [как показала ENTRY, напр. 10441]: " base
+    read -rep "  Сколько сессий [как показала ENTRY]: " n
+    read -rep "  ACME-порт [как показала ENTRY, напр. 10080]: " acme
+    [[ "$base" =~ ^[0-9]+$ && "$n" =~ ^[0-9]+$ && "$acme" =~ ^[0-9]+$ ]] || die "Порты и число сессий — числа"
+    [ "$n" -ge 1 ] && [ "$n" -le 64 ] || die "Сессий — от 1 до 64"
+    echo "  С какого IP этой машины подключаться к ENTRY (Enter — по маршруту)."
+    echo "  Его же ENTRY должна знать как «исходящий IP EXIT»."
+    ask_own_ip "IP источника" src 1
+    ask_mem "Лимит памяти на сессию" mem 256M
+    ask_panel
+    ask_ssh
+    confirm "обратный туннель → ${entry}:${TUN_PORT}, источник ${src:-по маршруту}\n$n сессий: 127.0.0.1:${base}..$((base + n - 1)) на ENTRY → 127.0.0.1:443 здесь\nACME: 127.0.0.1:${acme} на ENTRY → 127.0.0.1:80 здесь\nпанель $PANEL_IP, SSH $SSH_PORT (${SSH_ALLOW:-Anywhere})"
+
+    install_gost
+    mkdir -p "$GOST_DIR"; chmod 700 "$GOST_DIR"
+    printf 'ENTRY=%s\nPASS=%s\nBASE=%s\nN=%s\nACME=%s\nSRC=%s\nMEM=%s\n' \
+        "$entry" "$pass" "$base" "$n" "$acme" "$src" "$mem" > "$GOST_DIR/rev-client.env"
+    chmod 600 "$GOST_DIR/rev-client.env"
+
+    local ifq=""; [ -n "$src" ] && ifq="&interface=$src"
+    local fwd="relay+mtls://tunnel:${pass}@${entry}:${TUN_PORT}?${MUX}${ifq}"
+    cat > /etc/systemd/system/gost-rev@.service << EOF
+[Unit]
+Description=gost reverse tunnel: ENTRY 127.0.0.1:%i → local 443
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$GOST_BIN -L "rtcp://127.0.0.1:%i/127.0.0.1:443" -F "${fwd}"
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+MemoryMax=${mem}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > /etc/systemd/system/gost-rev-acme.service << EOF
+[Unit]
+Description=gost reverse ACME tunnel: ENTRY 127.0.0.1:${acme} → local 80
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$GOST_BIN -L "rtcp://127.0.0.1:${acme}/127.0.0.1:80" -F "${fwd}"
+Restart=always
+RestartSec=3
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    chmod 600 /etc/systemd/system/gost-rev@.service /etc/systemd/system/gost-rev-acme.service
+    exit_stop_fwd
+    exit_stop_rev
+    systemctl daemon-reload
+    local p
+    for ((p = base; p < base + n; p++)); do
+        systemctl enable "gost-rev@${p}" >/dev/null 2>&1
+        systemctl restart "gost-rev@${p}"
+    done
+    systemctl enable gost-rev-acme >/dev/null 2>&1
+    systemctl restart gost-rev-acme
+    drop_old_cron
+    # ENTRY перезапускает сервер в :30, мы переподключаемся в :33
+    install_restart_timer gost-restart 33 "gost-rev@*.service gost-rev-acme.service"
+
+    apply_sysctl
+    info "Настраиваю ufw..."
+    ufw_base
+    ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'panel' >/dev/null
+    ufw_close_public 443 80 2222 "$TUN_PORT"
+    ufw_finish
+    pin_ip "$PANEL_IP" panel
+
+    echo ""
+    info "Состояние:"
+    [ "$(tcp_probe 127.0.0.1 443)" = open ] && ok "127.0.0.1:443 — xray доступен" \
+        || warn "127.0.0.1:443 закрыт — xray слушает только внешний IP? Туннель не заработает"
+    [ "$(tcp_probe 127.0.0.1 80)" = open ] && ok "127.0.0.1:80 — ACME доступен" \
+        || warn "127.0.0.1:80 закрыт — сертификат через туннель не выпустится"
+    report_probe "$entry" "$TUN_PORT" open "gost-rev на ENTRY" "$src"
+    sleep 3
+    local est; est=$(ss -tn state established dst "$entry" "( dport = :${TUN_PORT} )" 2>/dev/null | tail -n +2 | wc -l)
+    if [ "$est" -ge $((n + 1)) ]; then ok "Подключено к ENTRY: $est из $((n + 1)) (сессии + ACME)"
+    else warn "Подключено к ENTRY: $est из $((n + 1)) — journalctl -u gost-rev@${base} -n 20"; fi
+    echo "  Проверка на ENTRY: tun-check — все порты должны принадлежать gost-rev"
+
+    reality_footer EXIT "127.0.0.1"
+    hr
+}
+
 # ── ENTRY gost: состояние хранится в $GOST_DIR/entry/<loc>.env ─────
 ENTRY_DIR="$GOST_DIR/entry"
 
@@ -6487,6 +6645,74 @@ loc_free_idx() {   # первый свободный номер 0..8
         echo "$used" | grep -qx "$i" || { echo "$i"; return; }
     done
     die "Больше 9 EXIT на одной ENTRY не поддерживается"
+}
+
+loc_mode() { local m; m=$(sed -n 's/^MODE=//p' "$ENTRY_DIR/$1.env" 2>/dev/null); echo "${m:-fwd}"; }
+rev_locs() { local l; for l in $(loc_list); do [ "$(loc_mode "$l")" = rev ] && echo "$l"; done; }
+
+stop_loc_units() {   # <loc> — снять прямые туннели этой EXIT на ENTRY
+    local loc="$1" u
+    systemctl disable --now "gost-${loc}.target" "gost-${loc}-acme.service" >/dev/null 2>&1
+    for u in $(systemctl list-units --plain --no-legend --all "gost-${loc}@*" 2>/dev/null | awk '{print $1}'); do
+        systemctl disable --now "$u" >/dev/null 2>&1
+    done
+    rm -f "/etc/systemd/system/gost-${loc}@.service" "/etc/systemd/system/gost-${loc}-acme.service" \
+          "/etc/systemd/system/gost-${loc}.target"
+    rm -rf "/etc/systemd/system/gost-${loc}.target.wants"
+    systemctl daemon-reload
+}
+
+REV_CONF="$GOST_DIR/entry/rev.conf"
+ensure_rev_server() {   # gost-rev на ENTRY: принимает обратные туннели от EXIT
+    if [ ! -f "$REV_CONF" ]; then
+        echo ""
+        echo -e "  ${BLD}Сервер обратных туннелей (один на все обратные EXIT)${RST}"
+        echo "  На каком адресе ЭТОЙ машины его слушать — тот, до которого EXIT достучится."
+        local l pass
+        ask_own_ip "Адрес gost-rev [Enter = все адреса]" l 1
+        pass=$(openssl rand -hex 16)
+        printf 'REV_LISTEN=%s\nREV_PASS=%s\n' "$l" "$pass" > "$REV_CONF"
+        chmod 600 "$REV_CONF"
+    fi
+    # shellcheck disable=SC1090
+    . "$REV_CONF"
+    if [ ! -f /etc/systemd/system/gost-rev.service ] || ! grep -q "$REV_PASS" /etc/systemd/system/gost-rev.service; then
+        cat > /etc/systemd/system/gost-rev.service << EOF
+[Unit]
+Description=gost reverse-tunnel server (EXIT dials in)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$GOST_BIN -L "relay+mtls://tunnel:${REV_PASS}@${REV_LISTEN}:${TUN_PORT}?bind=true&${MUX}"
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chmod 600 /etc/systemd/system/gost-rev.service
+        systemctl daemon-reload
+        systemctl enable gost-rev >/dev/null 2>&1
+        systemctl restart gost-rev
+    fi
+    systemctl is-active --quiet gost-rev && ok "gost-rev слушает ${REV_LISTEN:-*}:${TUN_PORT}" \
+        || warn "gost-rev не запустился: journalctl -u gost-rev -n 20"
+}
+
+rev_instructions() {   # <loc>
+    # shellcheck disable=SC1090
+    ( . "$REV_CONF"; . "$ENTRY_DIR/$1.env"
+      echo ""
+      echo -e "  ${BLD}На EXIT $1:${RST} haproxy-pair-setup.sh → 3 → EXIT → 2 (обратное), ввести:"
+      echo "     адрес ENTRY:  ${REV_LISTEN:-$(pub_ip)}"
+      echo -e "     пароль:       ${BLD}${REV_PASS}${RST}"
+      echo "     первый порт:  $BASE"
+      echo "     сессий:       $N"
+      echo "     ACME-порт:    $ACME"
+      echo "     IP источника: $EXIT" )
 }
 
 write_loc_units() {   # <loc> — юниты из env
@@ -6629,6 +6855,15 @@ add_gost_exit() {
     echo "  Selfsteal-домен(ы) этой EXIT — по ним haproxy выбирает, куда слать."
     echo "  DNS этих доменов → клиентский IP ENTRY. Несколько — через пробел."
     while true; do read -rep "  SNI: " sni; [ -n "$sni" ] && break; done
+    echo "  Направление: 1) прямое — ENTRY → EXIT;  2) обратное — EXIT → ENTRY"
+    echo "  (обратное — когда входной IP EXIT заблокирован из РФ: ping есть, TCP нет)"
+    local mode; read -rep "  Выбор [1]: " mode
+    if [ "${mode:-1}" = 2 ]; then add_gost_exit_rev "$loc" "$idx" "$sni"; return; fi
+    if [ "$(loc_mode "$loc")" = rev ]; then
+        local oex; oex=$(sed -n 's/^EXIT=//p' "$ENTRY_DIR/$loc.env")
+        ufw delete allow from "$oex" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
+        warn "$loc была обратной: на EXIT останови gost-rev@* и gost-rev-acme, иначе порты будут заняты"
+    fi
     ask_ip "Вход EXIT (gost-сервер)" ex
     while true; do
         read -rep "  Пароль туннеля (как показал EXIT): " pass
@@ -6639,7 +6874,7 @@ add_gost_exit() {
     [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le 64 ] || die "Сессий — от 1 до 64"
     echo "  Исходящий IP к этой EXIT (если у ENTRY отдельный «EU»-адрес). Enter — по маршруту."
     ask_own_ip "IP источника" src 1
-    read -rep "  Лимит памяти на сессию [Enter = 128M; на 1 ГБ RAM — 64M]: " mem; mem="${mem:-128M}"
+    ask_mem "Лимит памяти на сессию (на 1 ГБ RAM — 64M)" mem 128M
     echo "  Selfsteal на EXIT: nginx (ждёт PROXY v2 на 80) или Caddy (без него)?"
     read -rep "  nginx на EXIT? [y/N]: " a; acme_pp=0; [[ "${a,,}" == y* ]] && acme_pp=1
 
@@ -6649,6 +6884,7 @@ add_gost_exit() {
     mkdir -p "$ENTRY_DIR"; chmod 700 "$GOST_DIR" "$ENTRY_DIR"
     cat > "$ENTRY_DIR/$loc.env" << EOF
 IDX=$idx
+MODE=fwd
 EXIT=$ex
 PASS=$pass
 SNI="$sni"
@@ -6671,21 +6907,58 @@ EOF
     ok "Туннели $loc: $n сессий + ACME"
 }
 
+add_gost_exit_rev() {   # <loc> <idx> <sni>
+    local loc="$1" idx="$2" sni="$3" ex n a acme_pp
+    echo "  Исходящий IP EXIT — с него она будет подключаться к ENTRY"
+    echo "  (обычно «выходной» адрес EXIT; на него откроется ${TUN_PORT} здесь)."
+    ask_ip "IP EXIT" ex
+    read -rep "  Сколько сессий [Enter = 8]: " n; n="${n:-8}"
+    [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le 64 ] || die "Сессий — от 1 до 64"
+    echo "  Selfsteal на EXIT: nginx (ждёт PROXY v2 на 80) или Caddy (без него)?"
+    read -rep "  nginx на EXIT? [y/N]: " a; acme_pp=0; [[ "${a,,}" == y* ]] && acme_pp=1
+    local base=$((10441 + idx * 100)) acme=$((10080 + idx))
+    confirm "EXIT $loc (обратный): подключается с ${ex} на :${TUN_PORT}, SNI: $sni\n$n сессий → 127.0.0.1:${base}..$((base + n - 1)), ACME 127.0.0.1:${acme}"
+
+    stop_loc_units "$loc"   # если раньше была прямой — освободить порты
+    mkdir -p "$ENTRY_DIR"; chmod 700 "$GOST_DIR" "$ENTRY_DIR"
+    cat > "$ENTRY_DIR/$loc.env" << EOF
+IDX=$idx
+MODE=rev
+EXIT=$ex
+SNI="$sni"
+N=$n
+BASE=$base
+ACME=$acme
+ACME_PP=$acme_pp
+EOF
+    chmod 600 "$ENTRY_DIR/$loc.env"
+    ensure_rev_server
+    command -v ufw >/dev/null 2>&1 && ufw allow from "$ex" to any port "$TUN_PORT" proto tcp comment "gost-rev $loc" >/dev/null
+    pin_ip "$ex" "gost-rev $loc"
+    ok "EXIT $loc в обратном режиме — порты откроются, когда EXIT подключится"
+    rev_instructions "$loc"
+}
+
 remove_gost_exit() {
     local loc
     echo "  EXIT на этой ENTRY: $(loc_list | xargs)"
     read -rep "  Какую удалить: " loc
     [ -f "$ENTRY_DIR/$loc.env" ] || die "Нет такой: $loc"
-    systemctl disable --now "gost-${loc}.target" "gost-${loc}-acme.service" >/dev/null 2>&1
-    local u
-    for u in $(systemctl list-units --plain --no-legend --all "gost-${loc}@*" 2>/dev/null | awk '{print $1}'); do
-        systemctl disable --now "$u" >/dev/null 2>&1
-    done
-    rm -f "/etc/systemd/system/gost-${loc}@.service" "/etc/systemd/system/gost-${loc}-acme.service" \
-          "/etc/systemd/system/gost-${loc}.target"
-    rm -rf "/etc/systemd/system/gost-${loc}.target.wants"
+    if [ "$(loc_mode "$loc")" = rev ]; then
+        local ex; ex=$(sed -n 's/^EXIT=//p' "$ENTRY_DIR/$loc.env")
+        ufw delete allow from "$ex" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
+        sed -i "/^${ex}\s/d" "$PIN_LIST" 2>/dev/null
+        iptables -D INPUT -s "$ex" -j ACCEPT 2>/dev/null
+    else
+        stop_loc_units "$loc"
+    fi
     rm -f "$ENTRY_DIR/$loc.env"
-    systemctl daemon-reload
+    if [ -z "$(rev_locs)" ] && [ -f /etc/systemd/system/gost-rev.service ]; then
+        systemctl disable --now gost-rev gost-rev-restart.timer >/dev/null 2>&1
+        rm -f /etc/systemd/system/gost-rev.service "$REV_CONF"
+        systemctl daemon-reload
+        info "Обратных EXIT не осталось — gost-rev остановлен"
+    fi
     ok "EXIT $loc удалена"
     if [ -n "$(loc_list)" ]; then
         local cfg; cfg=$(gen_entry_haproxy); haproxy_apply "$cfg" "*"; rm -f "$cfg"
@@ -6732,6 +7005,8 @@ setup_gost_entry() {
     apply_sysctl
     drop_old_cron
     install_restart_timer gost-restart 33 "gost-*@*.service gost-*-acme.service"
+    # обратные: сервер здесь перезапускается в :30, EXIT переподключаются в :33
+    [ -n "$(rev_locs)" ] && install_restart_timer gost-rev-restart 30 "gost-rev.service"
     install_tun_check
 
     local cfg; cfg=$(gen_entry_haproxy)
@@ -6747,6 +7022,7 @@ setup_gost_entry() {
     echo ""
     sleep 3
     /usr/local/bin/tun-check 2>/dev/null | head -20
+    local l; for l in $(rev_locs); do rev_instructions "$l"; done
     entry_footer "${BIND_IP:-$(pub_ip)}"
     echo "   • Состояние туннелей в любой момент: tun-check"
 }
@@ -6759,14 +7035,24 @@ install_tun_check() {
 SINCE="${1:-1 hour ago}"
 for f in /etc/gost/entry/*.env; do
     [ -f "$f" ] || continue
-    loc=$(basename "$f" .env); . "$f"
-    act=0; for ((p = BASE; p < BASE + N; p++)); do systemctl is-active --quiet "gost-${loc}@${p}" && act=$((act + 1)); done
-    est=$(ss -tn state established "( dport = :8443 )" dst "$EXIT" 2>/dev/null | tail -n +2 | wc -l)
-    acme=$(systemctl is-active "gost-${loc}-acme" 2>/dev/null)
-    mem=$(systemctl show "gost-${loc}@${BASE}" -p MemoryCurrent --value 2>/dev/null)
+    loc=$(basename "$f" .env); MODE=fwd; . "$f"
+    if [ "$MODE" = rev ]; then
+        lst=$(ss -tlnp 2>/dev/null)
+        act=0; for ((p = BASE; p < BASE + N; p++)); do echo "$lst" | grep -q "127.0.0.1:${p} .*gost" && act=$((act + 1)); done
+        est=$(ss -tn state established "( sport = :8443 )" dst "$EXIT" 2>/dev/null | tail -n +2 | wc -l)
+        echo "$lst" | grep -q "127.0.0.1:${ACME} .*gost" && acme=active || acme=нет
+        mem=$(systemctl show gost-rev -p MemoryCurrent --value 2>/dev/null); unit="gost-rev, всего"
+        dir="обратн."
+    else
+        act=0; for ((p = BASE; p < BASE + N; p++)); do systemctl is-active --quiet "gost-${loc}@${p}" && act=$((act + 1)); done
+        est=$(ss -tn state established "( dport = :8443 )" dst "$EXIT" 2>/dev/null | tail -n +2 | wc -l)
+        acme=$(systemctl is-active "gost-${loc}-acme" 2>/dev/null)
+        mem=$(systemctl show "gost-${loc}@${BASE}" -p MemoryCurrent --value 2>/dev/null); unit="1 сессия"
+        dir="прямой"
+    fi
     [[ "$mem" =~ ^[0-9]+$ ]] && mem="$((mem / 1048576))M" || mem="-"
-    printf "  %-5s %-16s сессий %2d/%-2d  TLS до EXIT %2d  acme %-8s  память(1 сессия) %s\n" \
-        "$loc" "$EXIT" "$act" "$N" "$est" "$acme" "$mem"
+    printf "  %-5s %-7s %-16s сессий %2d/%-2d  TLS %2d  acme %-8s  память(%s) %s\n" \
+        "$loc" "$dir" "$EXIT" "$act" "$N" "$est" "$acme" "$unit" "$mem"
 done
 echo ""
 echo "  Обрывы haproxy с: $SINCE  (SD — плохо; sD/cD — простой, норма)"
@@ -6805,7 +7091,8 @@ echo "  2) ENTRY → RELAY → EXIT"
 echo "     клиент → haproxy → Reality на relay (ру-трафик выходит тут) → мост → EU"
 echo ""
 echo "  3) ENTRY → EXIT через gost-туннель (mux поверх mTLS)"
-echo "     адрес EXIT не светится клиентским трафиком; одна ENTRY — несколько EXIT по SNI"
+echo "     адрес EXIT не светится клиентским трафиком; одна ENTRY — несколько EXIT по SNI;"
+echo "     обратный режим — если входной IP EXIT заблокирован из РФ"
 echo ""
 echo "  4) Служебное"
 echo ""
@@ -6833,8 +7120,8 @@ case "$CH" in
         esac ;;
     3)
         pick_role "Схема 3: ENTRY → gost → EXIT" \
-            "EXIT  — gost-сервер (настраивать первой, выдаст пароль)" \
-            "ENTRY — haproxy + туннели (добавить / изменить EXIT)"
+            "EXIT  — прямой: gost-сервер (первой, выдаст пароль) / обратный: подключается к ENTRY (после ENTRY)" \
+            "ENTRY — haproxy + туннели (добавить / изменить EXIT, прямой или обратный)"
         case "$ROLE" in
             1) setup_gost_exit ;;
             2) setup_gost_entry ;;
@@ -7564,6 +7851,741 @@ rn_caddy_nginx_menu() {
   done
 }
 
+rn_install_roscom_geo() {
+  local answer rc=0
+  echo "Установка roscom-geoip.dat и roscom-geosite.dat с ежедневным автообновлением."
+  echo "При изменениях контейнер Remnanode будет пересоздан."
+  read -e -r -p "Продолжить? Введите yes: " answer || return 0
+  [[ "$answer" == yes ]] || return 0
+  bash <<'VPS_SETUP_ROSCOM_GEO' || rc=$?
+(
+set -Eeuo pipefail
+
+D=/opt/remnanode/geo
+B=/var/backups/roscom-geo
+S=/usr/local/bin/roscom-geo-update.sh
+
+echo "===== ROSCOM GEO INSTALLER v3.0 ====="
+
+cd /opt/remnanode
+
+echo "===== PRECHECK ====="
+
+docker compose config -q
+docker compose ps
+
+test -f docker-compose.yml || {
+    echo "ERROR: docker-compose.yml not found"
+    exit 1
+}
+
+mkdir -p "$D" "$B"
+
+echo "===== DEPENDENCIES ====="
+
+PKGS=()
+
+command -v curl >/dev/null || PKGS+=(curl)
+command -v git >/dev/null || PKGS+=(git)
+command -v python3 >/dev/null || PKGS+=(python3)
+command -v flock >/dev/null || PKGS+=(util-linux)
+
+python3 -c 'import yaml' 2>/dev/null ||
+    PKGS+=(python3-yaml)
+
+if [ "${#PKGS[@]}" -gt 0 ]; then
+    apt-get update
+    apt-get install -y "${PKGS[@]}"
+fi
+
+echo "===== STOP OLD TIMER ====="
+
+systemctl stop roscom-geo-update.timer 2>/dev/null || true
+
+echo "===== BACKUP UPDATER ====="
+
+if [ -f "$S" ]; then
+    cp -a "$S" "$B/updater-$(date +%Y%m%d-%H%M%S).sh"
+fi
+
+echo "===== INSTALL UPDATER ====="
+
+cat > "$S" <<'UPDATER'
+#!/bin/bash
+# ROSCOM GEO UPDATER v3.0
+
+set -Eeuo pipefail
+umask 022
+
+D=/opt/remnanode/geo
+B=/var/backups/roscom-geo
+C=/opt/remnanode/docker-compose.yml
+A=/usr/local/share/xray
+LOG=/var/log/roscom-geo-update.log
+MODE=${1:-update}
+
+mkdir -p "$D" "$B"
+
+exec 9>/run/roscom-geo-update.lock
+flock -n 9 || {
+    echo "ERROR: Another update is running"
+    exit 1
+}
+
+exec > >(tee -a "$LOG") 2>&1
+
+log() { echo "$(date '+%F %T') $*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+TMP=$(mktemp -d "$D/.update.XXXXXXXX")
+trap 'rm -rf -- "$TMP"' EXIT
+
+cd /opt/remnanode
+
+FILES=(roscom-geoip.dat roscom-geosite.dat)
+
+latest_tag() {
+    local repo="$1"
+    local tag=""
+
+    tag=$(
+        timeout 40 git ls-remote --tags --refs \
+            "https://github.com/hydraponique/$repo.git" \
+            2>/dev/null |
+        awk -F/ '{print $NF}' |
+        grep -E '^[0-9]{12}$' |
+        sort | tail -1
+    ) || true
+
+    if [ -z "$tag" ]; then
+        tag=$(
+            curl -fsSL --max-time 30 \
+                "https://data.jsdelivr.com/v1/packages/gh/hydraponique/$repo" |
+            grep -oE '"[0-9]{12}"' |
+            tr -d '"' | sort | tail -1
+        ) || true
+    fi
+
+    [[ "$tag" =~ ^[0-9]{12}$ ]] || return 1
+    printf '%s\n' "$tag"
+}
+
+fetch() {
+    local kind="$1"
+    local tag="$2"
+    local repo="roscomvpn-$kind"
+    local output="$TMP/roscom-$kind.dat"
+    local url
+
+    for url in \
+        "https://github.com/hydraponique/$repo/releases/download/$tag/$kind.dat" \
+        "https://cdn.jsdelivr.net/gh/hydraponique/$repo@$tag/release/$kind.dat" \
+        "https://raw.githubusercontent.com/hydraponique/$repo/$tag/release/$kind.dat"
+    do
+        log "DOWNLOAD: $url"
+
+        rm -f "$output"
+
+        if curl -fsSL \
+            --connect-timeout 15 \
+            --max-time 90 \
+            --retry 1 \
+            -o "$output" "$url"; then
+
+            if [ "$(stat -c %s "$output")" -gt 10000 ] &&
+               [ "$(od -An -tx1 -N1 "$output" | tr -d ' \n')" = "0a" ]; then
+
+                chmod 644 "$output"
+
+                log "OK: $kind.dat ($(stat -c %s "$output") bytes)"
+                return 0
+            fi
+        fi
+
+        log "WARN: Download or validation failed"
+    done
+
+    return 1
+}
+
+core_pid() {
+    local cid
+    cid=$(docker compose ps -q remnanode) || return 1
+    [ -n "$cid" ] || return 1
+
+    docker top "$cid" -eo pid,comm |
+        awk '$2 == "rw-core" || $2 == "xray" {print $1; exit}'
+}
+
+node_ready() {
+    local cid state health pid
+
+    cid=$(docker compose ps -q remnanode) || return 1
+    [ -n "$cid" ] || return 1
+
+    state=$(docker inspect -f \
+        '{{.State.Status}}' "$cid") || return 1
+
+    [ "$state" = "running" ] || return 1
+
+    health=$(docker inspect -f \
+        '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+        "$cid") || return 1
+
+    case "$health" in
+        healthy|none) ;;
+        *) return 1 ;;
+    esac
+
+    pid=$(core_pid) || return 1
+    [ -n "$pid" ]
+}
+
+wait_ready() {
+    local i count=0 previous="" current=""
+
+    for ((i=0; i<60; i++)); do
+
+        if node_ready; then
+            current=$(core_pid)
+
+            if [ -n "$current" ] &&
+               [ "$current" = "$previous" ]; then
+
+                count=$((count + 1))
+
+                if [ "$count" -ge 5 ]; then
+                    return 0
+                fi
+            else
+                count=0
+            fi
+
+            previous="$current"
+        else
+            count=0
+            previous=""
+        fi
+
+        sleep 3
+    done
+
+    return 1
+}
+
+verify_mounts() {
+    local cid mounts f host_hash container_hash
+
+    cid=$(docker compose ps -q remnanode) || return 1
+
+    mounts=$(docker inspect \
+        --format '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}' \
+        "$cid") || return 1
+
+    for f in "${FILES[@]}"; do
+
+        grep -Fxq "$D/$f $A/$f false" <<< "$mounts" ||
+            return 1
+
+        host_hash=$(sha256sum "$D/$f" |
+            awk '{print $1}') || return 1
+
+        container_hash=$(docker exec "$cid" \
+            sha256sum "$A/$f" |
+            awk '{print $1}') || return 1
+
+        [ "$host_hash" = "$container_hash" ] ||
+            return 1
+    done
+
+    return 0
+}
+
+recreate_node() {
+    docker compose up -d \
+        --no-deps \
+        --pull never \
+        --force-recreate remnanode
+}
+
+log "===== ROSCOM GEO $MODE START ====="
+
+node_ready || die "Remnanode/Xray is not ready"
+
+docker compose config -q
+
+CID=$(docker compose ps -q remnanode)
+
+for f in "${FILES[@]}"; do
+    [ ! -L "$D/$f" ] ||
+        die "Unexpected symbolic link: $D/$f"
+
+    if [ -e "$D/$f" ] && [ ! -f "$D/$f" ]; then
+        die "Not a regular file: $D/$f"
+    fi
+done
+
+if [ "$MODE" != "install" ]; then
+    verify_mounts ||
+        die "Existing DAT mounts or checksums are incorrect"
+fi
+
+log "Checking latest versions"
+
+IP_VER=$(latest_tag roscomvpn-geoip) ||
+    die "Cannot determine GeoIP version"
+
+SITE_VER=$(latest_tag roscomvpn-geosite) ||
+    die "Cannot determine GeoSite version"
+
+log "GeoIP: $IP_VER"
+log "GeoSite: $SITE_VER"
+
+fetch geoip "$IP_VER" ||
+    die "GeoIP download failed"
+
+fetch geosite "$SITE_VER" ||
+    die "GeoSite download failed"
+
+printf 'geoip=%s geosite=%s\n' \
+    "$IP_VER" "$SITE_VER" > "$TMP/VERSION"
+
+# При установке готовим изменённый Compose.
+# Остальные сервисы и volumes сохраняются.
+
+cp -a "$C" "$TMP/compose.new.yml"
+
+if [ "$MODE" = "install" ]; then
+
+    python3 - "$TMP/compose.new.yml" <<'PY'
+import sys
+import yaml
+from pathlib import Path
+
+p = Path(sys.argv[1])
+data = yaml.safe_load(p.read_text())
+
+service = data["services"]["remnanode"]
+
+volumes = service.get("volumes")
+
+if volumes is None:
+    volumes = []
+    service["volumes"] = volumes
+
+if not isinstance(volumes, list):
+    raise SystemExit("ERROR: Unsupported volumes format")
+
+changed = False
+
+for name in ("roscom-geoip.dat", "roscom-geosite.dat"):
+
+    source = "/opt/remnanode/geo/" + name
+    target = "/usr/local/share/xray/" + name
+    expected = source + ":" + target + ":ro"
+
+    found = False
+
+    for volume in volumes:
+
+        if isinstance(volume, str):
+            parts = volume.split(":")
+
+            if len(parts) >= 2 and parts[1] == target:
+
+                if volume != expected:
+                    raise SystemExit(
+                        "ERROR: Conflicting mount: " + target
+                    )
+
+                found = True
+
+            if len(parts) >= 2 and parts[1] == "/usr/local/share/xray":
+                raise SystemExit("ERROR: Existing full asset directory mount")
+
+        elif isinstance(volume, dict):
+
+            if volume.get("target") == "/usr/local/share/xray":
+                raise SystemExit("ERROR: Existing full asset directory mount")
+
+            if volume.get("target") == target:
+
+                if (
+                    volume.get("source") != source
+                    or volume.get("read_only") is not True
+                ):
+                    raise SystemExit(
+                        "ERROR: Conflicting mount: " + target
+                    )
+
+                found = True
+
+    if not found:
+        volumes.append(expected)
+        changed = True
+        print("ADD MOUNT:", expected)
+    else:
+        print("EXISTING MOUNT:", expected)
+
+if changed:
+    p.write_text(
+        yaml.safe_dump(
+            data,
+            sort_keys=False,
+            allow_unicode=True,
+            default_flow_style=False
+        )
+    )
+PY
+fi
+
+COMPOSE_CHANGED=0
+DAT_CHANGED=0
+
+cmp -s "$TMP/compose.new.yml" "$C" ||
+    COMPOSE_CHANGED=1
+
+for f in "${FILES[@]}"; do
+    cmp -s "$TMP/$f" "$D/$f" ||
+        DAT_CHANGED=1
+done
+
+if [ "$COMPOSE_CHANGED" -eq 0 ] &&
+   [ "$DAT_CHANGED" -eq 0 ] &&
+   verify_mounts; then
+
+    mv -f "$TMP/VERSION" "$D/VERSION"
+
+    log "OK: No changes; container restart not required"
+    exit 0
+fi
+
+echo "===== CREATE BACKUP ====="
+
+BACKUP=$(mktemp -d "$B/backup.XXXXXXXX")
+
+cp -a "$C" "$BACKUP/docker-compose.yml"
+
+for f in "${FILES[@]}" VERSION; do
+    if [ -f "$D/$f" ]; then
+        cp -a "$D/$f" "$BACKUP/"
+    fi
+done
+
+log "BACKUP: $BACKUP"
+
+rollback() {
+    trap - ERR INT TERM
+    set +e
+
+    log "===== ROLLBACK START ====="
+
+    RESTORED=1
+
+    cp -a "$BACKUP/docker-compose.yml" "$C" ||
+        RESTORED=0
+
+    for f in "${FILES[@]}" VERSION; do
+
+        if [ -f "$BACKUP/$f" ]; then
+
+            cp -a "$BACKUP/$f" "$TMP/restore-$f" &&
+            mv -f "$TMP/restore-$f" "$D/$f" ||
+                RESTORED=0
+        else
+            rm -f "$D/$f" || RESTORED=0
+        fi
+    done
+
+    if [ "$RESTORED" -eq 1 ] &&
+       docker compose config -q &&
+       recreate_node &&
+       wait_ready; then
+
+        log "ROLLBACK: Previous configuration restored"
+    else
+        log "CRITICAL: Manual recovery required"
+        log "BACKUP: $BACKUP"
+    fi
+
+    exit 1
+}
+
+trap 'rollback' ERR INT TERM
+
+echo "===== APPLY GEO FILES ====="
+
+for f in "${FILES[@]}"; do
+    mv -f "$TMP/$f" "$D/$f"
+done
+
+if [ "$COMPOSE_CHANGED" -eq 1 ]; then
+
+    echo "===== UPDATE DOCKER COMPOSE ====="
+
+    cat "$TMP/compose.new.yml" > "$C"
+fi
+
+docker compose config -q
+
+echo "===== VALIDATE COMPOSE MOUNTS ====="
+
+docker compose config --format json |
+python3 -c '
+import json, sys
+
+data = json.load(sys.stdin)
+
+volumes = data["services"]["remnanode"].get("volumes", [])
+
+for name in ("roscom-geoip.dat", "roscom-geosite.dat"):
+    assert any(
+        v.get("source") == "/opt/remnanode/geo/" + name
+        and v.get("target") == "/usr/local/share/xray/" + name
+        and v.get("read_only") is True
+        for v in volumes
+    ), "Missing required mount: " + name
+
+    print(name + ": OK")
+'
+
+log "RECREATE: Remnanode only"
+
+recreate_node || rollback
+
+log "Waiting for stable Xray core"
+
+wait_ready || rollback
+
+verify_mounts || rollback
+
+mv -f "$TMP/VERSION" "$D/VERSION"
+
+trap - ERR INT TERM
+
+log "UPDATED: geoip=$IP_VER geosite=$SITE_VER"
+log "OK: Remnanode and DAT mounts verified"
+log "===== UPDATE COMPLETE ====="
+
+UPDATER
+
+chmod 755 "$S"
+bash -n "$S"
+
+echo "===== RANDOM SCHEDULE ====="
+
+if [ ! -s "$B/schedule" ]; then
+
+    MINUTES=$(shuf -i 0-179 -n 1)
+
+    printf '%02d:%02d:00\n' \
+        "$((3 + MINUTES / 60))" \
+        "$((MINUTES % 60))" > "$B/schedule"
+fi
+
+SCHEDULE=$(cat "$B/schedule")
+
+[[ "$SCHEDULE" =~ ^0[345]:[0-5][0-9]:00$ ]] || {
+    echo "ERROR: Invalid schedule: $SCHEDULE"
+    exit 1
+}
+
+echo "Daily update: $SCHEDULE MSK"
+
+echo "===== SYSTEMD SERVICE ====="
+
+cat > /etc/systemd/system/roscom-geo-update.service <<'SERVICE'
+[Unit]
+Description=RoscomVPN GeoIP and GeoSite update
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/remnanode
+ExecStart=/usr/local/bin/roscom-geo-update.sh
+TimeoutStartSec=40min
+SERVICE
+
+echo "===== SYSTEMD TIMER ====="
+
+cat > /etc/systemd/system/roscom-geo-update.timer <<TIMER
+[Unit]
+Description=Daily RoscomVPN GEO update
+
+[Timer]
+OnCalendar=*-*-* $SCHEDULE Europe/Moscow
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+TIMER
+
+echo "===== LOGROTATE ====="
+
+cat > /etc/logrotate.d/roscom-geo-update <<'LOGROTATE'
+/var/log/roscom-geo-update.log {
+    weekly
+    rotate 4
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+LOGROTATE
+
+echo "===== VALIDATE SYSTEMD ====="
+
+systemd-analyze verify \
+    /etc/systemd/system/roscom-geo-update.service \
+    /etc/systemd/system/roscom-geo-update.timer
+
+echo "===== DISABLE OLD CRON ====="
+
+if [ -f /etc/cron.d/roscom-geo-update ]; then
+
+    mv /etc/cron.d/roscom-geo-update \
+        "$B/cron-$(date +%Y%m%d-%H%M%S)"
+fi
+
+systemctl daemon-reload
+
+echo "===== SAVE OTHER CONTAINER IDS ====="
+
+docker compose ps --format json > /dev/null
+
+NGINX_BEFORE=$(docker compose ps -q nginx 2>/dev/null || true)
+CADDY_BEFORE=$(docker compose ps -q caddy 2>/dev/null || true)
+
+echo "===== FIRST INSTALLATION ====="
+
+if ! "$S" install; then
+
+    systemctl disable --now \
+        roscom-geo-update.timer 2>/dev/null || true
+
+    echo "ERROR: Installation failed"
+    exit 1
+fi
+
+echo "===== TEST REPEATED UPDATE ====="
+
+BEFORE=$(docker compose ps -q remnanode)
+
+systemctl reset-failed roscom-geo-update.service || true
+
+if ! systemctl start roscom-geo-update.service; then
+
+    journalctl -u roscom-geo-update.service \
+        -n 50 --no-pager
+
+    echo "ERROR: Auto update test failed"
+    exit 1
+fi
+
+AFTER=$(docker compose ps -q remnanode)
+
+if [ "$BEFORE" = "$AFTER" ]; then
+    echo "OK: No unnecessary container recreation"
+else
+    echo "WARN: DAT changed during repeated update"
+fi
+
+echo "===== ENABLE AUTOUPDATE ====="
+
+systemctl enable --now roscom-geo-update.timer
+
+echo
+echo "===== INSTALLED VERSION ====="
+
+cat "$D/VERSION"
+
+echo
+echo "===== GEO FILES ====="
+
+ls -lh "$D"/roscom-*.dat
+sha256sum "$D"/roscom-*.dat
+
+echo
+echo "===== CONTAINER MOUNTS ====="
+
+CID=$(docker compose ps -q remnanode)
+
+docker inspect "$CID" \
+    --format '{{range .Mounts}}{{println .Source "->" .Destination "| RW:" .RW}}{{end}}'
+
+echo
+echo "===== CONTAINER DAT FILES ====="
+
+docker exec "$CID" sh -c \
+    'ls -lh /usr/local/share/xray/*.dat'
+
+echo
+echo "===== OTHER SERVICES ====="
+
+NGINX_AFTER=$(docker compose ps -q nginx 2>/dev/null || true)
+CADDY_AFTER=$(docker compose ps -q caddy 2>/dev/null || true)
+
+if [ -n "$NGINX_BEFORE" ]; then
+    if [ "$NGINX_BEFORE" = "$NGINX_AFTER" ]; then
+        echo "NGINX: UNTOUCHED"
+    else
+        echo "NGINX: CONTAINER ID CHANGED"
+    fi
+fi
+
+if [ -n "$CADDY_BEFORE" ]; then
+    if [ "$CADDY_BEFORE" = "$CADDY_AFTER" ]; then
+        echo "CADDY: UNTOUCHED"
+    else
+        echo "CADDY: CONTAINER ID CHANGED"
+    fi
+fi
+
+echo
+echo "===== AUTOUPDATE STATUS ====="
+
+systemctl is-enabled roscom-geo-update.timer
+systemctl is-active roscom-geo-update.timer
+
+echo
+echo "===== NEXT UPDATE ====="
+
+systemctl list-timers --all roscom-geo-update.timer
+
+echo
+echo "===== CONTAINER STATUS ====="
+
+docker compose ps
+
+echo
+echo "===== CORE PROCESSES ====="
+
+docker top "$CID" -eo pid,comm
+
+echo
+echo "===== UPDATE LOG ====="
+
+tail -20 /var/log/roscom-geo-update.log
+
+echo
+echo "=========================================="
+echo " ROSCOM GEO v3.0: INSTALLATION COMPLETE"
+echo " CUSTOM DAT: INSTALLED"
+echo " EXISTING VOLUMES: PRESERVED"
+echo " AUTOUPDATE: ENABLED"
+echo " DAILY SCHEDULE: $SCHEDULE MSK"
+echo "=========================================="
+)
+VPS_SETUP_ROSCOM_GEO
+  if (( rc != 0 )); then
+    echo "Установка DAT завершилась с кодом $rc. Проверьте сообщения выше."
+  fi
+  return "$rc"
+}
+
 setup_remnanode() {
   while true; do
     print_header
@@ -7592,9 +8614,10 @@ setup_remnanode() {
     echo "  6) Сменить домен SelfSteal (Caddy / Nginx)"
     echo "  7) HAProxy Pair — настройка ENTRY / RELAY / EXIT"
     echo "  8) Замена Caddy на Nginx SelfSteal (миграция v6.3)"
+    echo "  9) Установить кастомные DAT-файлы (Roscom Geo)"
     echo "  0) Назад"
     echo ""
-    read -e -p "Выберите [0-8]: " RN_METHOD
+    read -e -p "Выберите [0-9]: " RN_METHOD || return 0
 
     case $RN_METHOD in
         1) setup_remnanode_builtin ;;
@@ -7605,12 +8628,13 @@ setup_remnanode() {
         6) rn_change_selfsteal_domain ;;
         7) rn_haproxy_pair ;;
         8) rn_caddy_nginx_menu ;;
+        9) rn_install_roscom_geo ;;
         0) return ;;
         *) echo "Неверный выбор." ;;
     esac
 
     # методы 1-3 завершаются сами; после них возврат в это подменю
-    [[ "$RN_METHOD" =~ ^[12367]$ ]] && { echo ""; read -e -p "Нажмите Enter для возврата..."; }
+    [[ "$RN_METHOD" =~ ^[123679]$ ]] && { echo ""; read -e -p "Нажмите Enter для возврата..."; }
   done
 }
 
