@@ -7874,12 +7874,15 @@ B=/var/backups/roscom-geo
 S=/usr/local/bin/roscom-geo-update.sh
 
 geo_select_compose() {
-    if docker compose version >/dev/null 2>&1; then
+    local version
+    if version=$(docker compose version --short 2>/dev/null) &&
+       [[ "$version" =~ ^v?([2-9]|[1-9][0-9]+)\. ]]; then
         GEO_COMPOSE=(docker compose)
-    elif docker-compose version >/dev/null 2>&1; then
+    elif version=$(docker-compose version --short 2>/dev/null) &&
+         [[ "$version" =~ ^v?([2-9]|[1-9][0-9]+)\. ]]; then
         GEO_COMPOSE=(docker-compose)
     else
-        echo 'ERROR: Docker Compose is unavailable (docker compose or docker-compose).' >&2
+        echo 'ERROR: Roscom Geo requires Docker Compose v2 or newer. Install the Compose plugin and verify docker compose version.' >&2
         return 1
     fi
 }
@@ -8127,22 +8130,7 @@ verify_mounts() {
 }
 
 recreate_node() {
-    local help image
-    local -a pull_options=()
-    help=$("${GEO_COMPOSE[@]}" up --help) || return 1
-    if [[ "$help" =~ --pull[[:space:]] ]]; then
-        pull_options=(--pull never)
-    else
-        image=$("${GEO_COMPOSE[@]}" config | python3 -c '
-import sys, yaml
-image = yaml.safe_load(sys.stdin)["services"]["remnanode"].get("image")
-if not image:
-    sys.exit("ERROR: remnanode image is missing from Compose")
-print(image)
-') || return 1
-        docker image inspect "$image" >/dev/null || return 1
-    fi
-    "${GEO_COMPOSE[@]}" up -d --no-deps "${pull_options[@]}" --force-recreate remnanode
+    "${GEO_COMPOSE[@]}" up -d --no-deps --pull never --force-recreate remnanode
 }
 
 log "===== ROSCOM GEO $MODE START ====="
