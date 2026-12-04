@@ -7873,16 +7873,11 @@ D=/opt/remnanode/geo
 B=/var/backups/roscom-geo
 S=/usr/local/bin/roscom-geo-update.sh
 
-geo_select_compose() {
+geo_require_compose() {
     local version
-    if version=$(docker compose version --short 2>/dev/null) &&
-       [[ "$version" =~ ^v?([2-9]|[1-9][0-9]+)\. ]]; then
-        GEO_COMPOSE=(docker compose)
-    elif version=$(docker-compose version --short 2>/dev/null) &&
-         [[ "$version" =~ ^v?([2-9]|[1-9][0-9]+)\. ]]; then
-        GEO_COMPOSE=(docker-compose)
-    else
-        echo 'ERROR: Roscom Geo requires Docker Compose v2 or newer. Install the Compose plugin and verify docker compose version.' >&2
+    if ! version=$(docker compose version --short 2>/dev/null) ||
+       [[ ! "$version" =~ ^v?([2-9]|[1-9][0-9]+)\. ]]; then
+        echo 'ERROR: Roscom Geo requires the Docker Compose plugin v2 or newer (docker compose version).' >&2
         return 1
     fi
 }
@@ -7893,10 +7888,10 @@ cd /opt/remnanode
 
 echo "===== PRECHECK ====="
 
-geo_select_compose
+geo_require_compose
 
-"${GEO_COMPOSE[@]}" config -q
-"${GEO_COMPOSE[@]}" ps
+docker compose config -q
+docker compose ps
 
 test -f docker-compose.yml || {
     echo "ERROR: docker-compose.yml not found"
@@ -7936,7 +7931,7 @@ echo "===== INSTALL UPDATER ====="
 
 {
 printf '%s\n' '#!/bin/bash'
-declare -f geo_select_compose
+declare -f geo_require_compose
 cat <<'UPDATER'
 # ROSCOM GEO UPDATER v3.0
 
@@ -7950,7 +7945,12 @@ A=/usr/local/share/xray
 LOG=/var/log/roscom-geo-update.log
 MODE=${1:-update}
 
-geo_select_compose
+case "$MODE" in
+    install|update|check) ;;
+    *) echo "Usage: $0 [install|update|check]" >&2; exit 2 ;;
+esac
+
+geo_require_compose
 
 mkdir -p "$D" "$B"
 
@@ -8038,7 +8038,7 @@ fetch() {
 
 core_pid() {
     local cid
-    cid=$("${GEO_COMPOSE[@]}" ps -q remnanode) || return 1
+    cid=$(docker compose ps -q remnanode) || return 1
     [ -n "$cid" ] || return 1
 
     docker top "$cid" -eo pid,comm |
@@ -8048,7 +8048,7 @@ core_pid() {
 node_ready() {
     local cid state health pid
 
-    cid=$("${GEO_COMPOSE[@]}" ps -q remnanode) || return 1
+    cid=$(docker compose ps -q remnanode) || return 1
     [ -n "$cid" ] || return 1
 
     state=$(docker inspect -f \
@@ -8104,7 +8104,7 @@ wait_ready() {
 verify_mounts() {
     local cid mounts f host_hash container_hash
 
-    cid=$("${GEO_COMPOSE[@]}" ps -q remnanode) || return 1
+    cid=$(docker compose ps -q remnanode) || return 1
 
     mounts=$(docker inspect \
         --format '{{range .Mounts}}{{println .Source .Destination .RW}}{{end}}' \
@@ -8130,16 +8130,16 @@ verify_mounts() {
 }
 
 recreate_node() {
-    "${GEO_COMPOSE[@]}" up -d --no-deps --pull never --force-recreate remnanode
+    docker compose up -d --no-deps --pull never --force-recreate remnanode
 }
 
 log "===== ROSCOM GEO $MODE START ====="
 
 node_ready || die "Remnanode/Xray is not ready"
 
-"${GEO_COMPOSE[@]}" config -q
+docker compose config -q
 
-CID=$("${GEO_COMPOSE[@]}" ps -q remnanode)
+CID=$(docker compose ps -q remnanode)
 
 for f in "${FILES[@]}"; do
     [ ! -L "$D/$f" ] ||
@@ -8279,10 +8279,17 @@ if [ "$COMPOSE_CHANGED" -eq 0 ] &&
    [ "$DAT_CHANGED" -eq 0 ] &&
    verify_mounts; then
 
-    mv -f "$TMP/VERSION" "$D/VERSION"
+    if [ "$MODE" != "check" ]; then
+        mv -f "$TMP/VERSION" "$D/VERSION"
+    fi
 
     log "OK: No changes; container restart not required"
     exit 0
+fi
+
+if [ "$MODE" = "check" ]; then
+    log "DAT changes are available; check mode did not apply them"
+    exit 3
 fi
 
 echo "===== CREATE BACKUP ====="
@@ -8323,7 +8330,7 @@ rollback() {
     done
 
     if [ "$RESTORED" -eq 1 ] &&
-       "${GEO_COMPOSE[@]}" config -q &&
+       docker compose config -q &&
        recreate_node &&
        wait_ready; then
 
@@ -8351,11 +8358,11 @@ if [ "$COMPOSE_CHANGED" -eq 1 ]; then
     cat "$TMP/compose.new.yml" > "$C"
 fi
 
-"${GEO_COMPOSE[@]}" config -q
+docker compose config -q
 
 echo "===== VALIDATE COMPOSE MOUNTS ====="
 
-"${GEO_COMPOSE[@]}" config |
+docker compose config |
 python3 -c '
 import sys, yaml
 
@@ -8486,8 +8493,8 @@ systemctl daemon-reload
 
 echo "===== SAVE OTHER CONTAINER IDS ====="
 
-NGINX_BEFORE=$("${GEO_COMPOSE[@]}" ps -q nginx 2>/dev/null || true)
-CADDY_BEFORE=$("${GEO_COMPOSE[@]}" ps -q caddy 2>/dev/null || true)
+NGINX_BEFORE=$(docker compose ps -q nginx 2>/dev/null || true)
+CADDY_BEFORE=$(docker compose ps -q caddy 2>/dev/null || true)
 
 echo "===== FIRST INSTALLATION ====="
 
@@ -8502,26 +8509,26 @@ fi
 
 echo "===== TEST REPEATED UPDATE ====="
 
-BEFORE=$("${GEO_COMPOSE[@]}" ps -q remnanode)
+BEFORE=$(docker compose ps -q remnanode)
 
-systemctl reset-failed roscom-geo-update.service || true
+if "$S" check; then
+    :
+else
+    check_status=$?
+    if [ "$check_status" -ne 3 ]; then
+        echo "ERROR: Auto update check failed"
+        exit 1
+    fi
+    echo "New DAT files appeared during installation; the next scheduled run will apply them."
+fi
 
-if ! systemctl start roscom-geo-update.service; then
+AFTER=$(docker compose ps -q remnanode)
 
-    journalctl -u roscom-geo-update.service \
-        -n 50 --no-pager
-
-    echo "ERROR: Auto update test failed"
+if [ -z "$BEFORE" ] || [ "$BEFORE" != "$AFTER" ]; then
+    echo "ERROR: Remnanode container changed during the repeat check"
     exit 1
 fi
-
-AFTER=$("${GEO_COMPOSE[@]}" ps -q remnanode)
-
-if [ "$BEFORE" = "$AFTER" ]; then
-    echo "OK: No unnecessary container recreation"
-else
-    echo "WARN: DAT changed during repeated update"
-fi
+echo "OK: Remnanode container ID unchanged"
 
 echo "===== ENABLE AUTOUPDATE ====="
 
@@ -8541,7 +8548,7 @@ sha256sum "$D"/roscom-*.dat
 echo
 echo "===== CONTAINER MOUNTS ====="
 
-CID=$("${GEO_COMPOSE[@]}" ps -q remnanode)
+CID=$(docker compose ps -q remnanode)
 
 docker inspect "$CID" \
     --format '{{range .Mounts}}{{println .Source "->" .Destination "| RW:" .RW}}{{end}}'
@@ -8555,8 +8562,8 @@ docker exec "$CID" sh -c \
 echo
 echo "===== OTHER SERVICES ====="
 
-NGINX_AFTER=$("${GEO_COMPOSE[@]}" ps -q nginx 2>/dev/null || true)
-CADDY_AFTER=$("${GEO_COMPOSE[@]}" ps -q caddy 2>/dev/null || true)
+NGINX_AFTER=$(docker compose ps -q nginx 2>/dev/null || true)
+CADDY_AFTER=$(docker compose ps -q caddy 2>/dev/null || true)
 
 if [ -n "$NGINX_BEFORE" ]; then
     if [ "$NGINX_BEFORE" = "$NGINX_AFTER" ]; then
@@ -8588,7 +8595,7 @@ systemctl list-timers --all roscom-geo-update.timer
 echo
 echo "===== CONTAINER STATUS ====="
 
-"${GEO_COMPOSE[@]}" ps
+docker compose ps
 
 echo
 echo "===== CORE PROCESSES ====="
