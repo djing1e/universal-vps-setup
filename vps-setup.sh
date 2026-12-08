@@ -7860,18 +7860,22 @@ rn_caddy_nginx_menu() {
 }
 
 rn_install_roscom_geo() {
-  local answer rc=0
+  local answer stage
   echo "Установка roscom-geoip.dat и roscom-geosite.dat с ежедневным автообновлением."
   echo "При изменениях контейнер Remnanode будет пересоздан."
   read -e -r -p "Продолжить? Введите yes: " answer || return 0
   [[ "$answer" == yes ]] || return 0
-  bash <<'VPS_SETUP_ROSCOM_GEO' || rc=$?
+
+  stage=$(mktemp /run/roscom-geo-install.XXXXXXXX) || return 1
+  if ! cat > "$stage" <<'VPS_SETUP_ROSCOM_GEO'
 (
 set -Eeuo pipefail
 
 D=/opt/remnanode/geo
 B=/var/backups/roscom-geo
 S=/usr/local/bin/roscom-geo-update.sh
+STAGED_UPDATER=
+trap 'rm -f -- "${1:-}" "${STAGED_UPDATER:-}"' EXIT
 
 geo_require_compose() {
     local version
@@ -7882,7 +7886,7 @@ geo_require_compose() {
     fi
 }
 
-echo "===== ROSCOM GEO INSTALLER v3.0 ====="
+echo "===== ROSCOM GEO INSTALLER v3.1 ====="
 
 cd /opt/remnanode
 
@@ -7898,7 +7902,8 @@ test -f docker-compose.yml || {
     exit 1
 }
 
-mkdir -p "$D" "$B"
+mkdir -p "$D"
+install -d -m 0700 "$B"
 
 echo "===== DEPENDENCIES ====="
 
@@ -7919,7 +7924,13 @@ fi
 
 echo "===== STOP OLD TIMER ====="
 
-systemctl stop roscom-geo-update.timer 2>/dev/null || true
+if systemctl is-active --quiet roscom-geo-update.timer; then
+    systemctl stop roscom-geo-update.timer
+fi
+if systemctl is-active --quiet roscom-geo-update.service; then
+    echo "ERROR: Roscom Geo update already running; retry after it finishes" >&2
+    exit 1
+fi
 
 echo "===== BACKUP UPDATER ====="
 
@@ -7929,11 +7940,13 @@ fi
 
 echo "===== INSTALL UPDATER ====="
 
+STAGED_UPDATER=$(mktemp /usr/local/bin/.roscom-geo-update.XXXXXXXX)
+
 {
 printf '%s\n' '#!/bin/bash'
 declare -f geo_require_compose
 cat <<'UPDATER'
-# ROSCOM GEO UPDATER v3.0
+# ROSCOM GEO UPDATER v3.1
 
 set -Eeuo pipefail
 umask 022
@@ -7946,13 +7959,18 @@ LOG=/var/log/roscom-geo-update.log
 MODE=${1:-update}
 
 case "$MODE" in
-    install|update|check) ;;
-    *) echo "Usage: $0 [install|update|check]" >&2; exit 2 ;;
+    install|update|check|recover) ;;
+    *) echo "Usage: $0 [install|update|check|recover]" >&2; exit 2 ;;
 esac
 
+PENDING="$B/pending"
+if [ "$MODE" = "recover" ] && [ ! -f "$PENDING" ]; then
+    exit 0
+fi
 geo_require_compose
 
-mkdir -p "$D" "$B"
+mkdir -p "$D"
+install -d -m 0700 "$B"
 
 exec 9>/run/roscom-geo-update.lock
 flock -n 9 || {
@@ -7960,7 +7978,7 @@ flock -n 9 || {
     exit 1
 }
 
-exec > >(tee -a "$LOG") 2>&1
+exec > >(tee -a "$LOG" 9>&-) 2>&1
 
 log() { echo "$(date '+%F %T') $*"; }
 die() { log "ERROR: $*"; exit 1; }
@@ -8129,13 +8147,121 @@ verify_mounts() {
     return 0
 }
 
-recreate_node() {
-    docker compose up -d --no-deps --pull never --force-recreate remnanode
+verify_asset_env() {
+    local cid
+    cid=$(docker compose ps -q remnanode) || return 1
+    [ -n "$cid" ] &&
+        docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" |
+        grep -Fx "XRAY_LOCATION_ASSET=$A" >/dev/null
 }
+
+compose_image_id() {
+    local image
+    image=$(docker compose "$@" config --format json | python3 -c '
+import json, sys
+print(json.load(sys.stdin)["services"]["remnanode"]["image"])
+') || return 1
+    [ -n "$image" ] || return 1
+    docker image inspect -f '{{.Id}}' "$image"
+}
+
+recreate_node() {
+    timeout --kill-after=10s 120s docker compose "$@" up -d --no-deps --pull never --force-recreate remnanode
+}
+
+verify_image() {
+    local cid
+    cid=$(docker compose ps -q remnanode) || return 1
+    [ -n "$cid" ] &&
+        [ "$(docker inspect -f '{{.Image}}' "$cid")" = "$IMAGE_ID" ]
+}
+
+validate_categories() {
+    local probe="$TMP/probe"
+    install -d -m 0755 "$probe" || return 1
+    ln -- "$TMP/roscom-geoip.dat" "$TMP/roscom-geosite.dat" "$probe/" || return 1
+    cat > "$probe/probe.json" <<'XRAY_PROBE'
+{
+  "outbounds": [{"protocol": "freedom", "tag": "probe"}],
+  "routing": {"rules": [
+    {"type": "field", "ip": ["ext:roscom-geoip.dat:direct"], "outboundTag": "probe"},
+    {"type": "field", "domain": ["ext:roscom-geosite.dat:category-ru"], "outboundTag": "probe"}
+  ]}
+}
+XRAY_PROBE
+    timeout --kill-after=10s 60s docker run --rm --network none --pull never \
+        --env "XRAY_LOCATION_ASSET=$A" --volume "$probe:$A:ro" \
+        --entrypoint /usr/local/bin/xray "$IMAGE_ID" run -test -config "$A/probe.json"
+}
+
+restore_file() {
+    local source="$1" target="$2" stage
+    stage=$(mktemp "$(dirname "$target")/.roscom-restore.XXXXXXXX") || return 1
+    if ! cp -aT -- "$source" "$stage" || ! mv -fT -- "$stage" "$target"; then
+        rm -f -- "$stage"
+        return 1
+    fi
+}
+
+rollback() {
+    local backup old_cid f
+    read -r backup < "$PENDING" || return 1
+    [[ "$backup" == "$B"/backup.* && -d "$backup" && ! -L "$backup" ]] || return 1
+    read -r IMAGE_ID < "$backup/image-id" || return 1
+    read -r old_cid < "$backup/container-id" || return 1
+    [[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ && "$old_cid" =~ ^[a-f0-9]{12,64}$ ]] || return 1
+    log "===== ROLLBACK START ($backup) ====="
+    restore_file "$backup/docker-compose.yml" "$C" || return 1
+    for f in "${FILES[@]}" VERSION; do
+        if [ -f "$backup/$f" ]; then
+            restore_file "$backup/$f" "$D/$f" || return 1
+        else
+            rm -f -- "$D/$f" || return 1
+        fi
+    done
+
+    if [ "$(docker compose ps -aq remnanode)" = "$old_cid" ] &&
+       [ "$(docker inspect -f '{{.Image}}' "$old_cid")" = "$IMAGE_ID" ] &&
+       timeout --kill-after=10s 45s docker start "$old_cid" >/dev/null &&
+       wait_ready && verify_image; then
+        :
+    else
+        if [ "$(compose_image_id)" = "$IMAGE_ID" ]; then
+            recreate_node || return 1
+        else
+            # A moved local tag must not change the image used for recovery.
+            docker image inspect "$IMAGE_ID" >/dev/null || return 1
+            printf 'services:\n  remnanode:\n    image: "%s"\n' "$IMAGE_ID" > "$TMP/rollback-image.yml" || return 1
+            recreate_node -f "$C" -f "$TMP/rollback-image.yml" || return 1
+        fi
+        wait_ready && verify_image || return 1
+    fi
+    if [ -f "$backup/managed-mounts" ]; then
+        verify_mounts || return 1
+    fi
+    rm -f -- "$PENDING" || return 1
+    log "ROLLBACK: Previous configuration and image restored"
+}
+
+recover_pending() {
+    if ! rollback; then
+        log "CRITICAL: Recovery incomplete. Retained transaction marker: $PENDING"
+        return 1
+    fi
+}
+
+if [ -f "$PENDING" ]; then
+    [ "$MODE" != "check" ] || die "Interrupted update requires recovery: $PENDING"
+    recover_pending || exit 1
+    # Return after recovery. Keep the recovered node running until the next update.
+    exit 0
+fi
+[ "$MODE" != "recover" ] || exit 0
 
 log "===== ROSCOM GEO $MODE START ====="
 
 node_ready || die "Remnanode/Xray is not ready"
+[[ -f "$C" && ! -L "$C" ]] || die "Expected a regular Compose file: $C"
 
 docker compose config -q
 
@@ -8180,9 +8306,7 @@ printf 'geoip=%s geosite=%s\n' \
 
 cp -a "$C" "$TMP/compose.new.yml"
 
-if [ "$MODE" = "install" ]; then
-
-    python3 - "$TMP/compose.new.yml" <<'PY'
+python3 - "$TMP/compose.new.yml" <<'PY'
 import sys
 import yaml
 from pathlib import Path
@@ -8202,6 +8326,23 @@ if not isinstance(volumes, list):
     raise SystemExit("ERROR: Unsupported volumes format")
 
 changed = False
+env = service.get("environment")
+if env is None:
+    env = service["environment"] = {}
+asset = "/usr/local/share/xray"
+if isinstance(env, dict):
+    if env.get("XRAY_LOCATION_ASSET") != asset:
+        env["XRAY_LOCATION_ASSET"] = asset
+        changed = True
+elif isinstance(env, list):
+    target = "XRAY_LOCATION_ASSET=" + asset
+    candidates = [v for v in env if isinstance(v, str) and v.split("=", 1)[0] == "XRAY_LOCATION_ASSET"]
+    if candidates != [target]:
+        env[:] = [v for v in env if not isinstance(v, str) or v.split("=", 1)[0] != "XRAY_LOCATION_ASSET"]
+        env.append(target)
+        changed = True
+else:
+    raise SystemExit("ERROR: Unsupported environment format")
 
 for name in ("roscom-geoip.dat", "roscom-geosite.dat"):
 
@@ -8262,7 +8403,6 @@ if changed:
         )
     )
 PY
-fi
 
 COMPOSE_CHANGED=0
 DAT_CHANGED=0
@@ -8277,7 +8417,7 @@ done
 
 if [ "$COMPOSE_CHANGED" -eq 0 ] &&
    [ "$DAT_CHANGED" -eq 0 ] &&
-   verify_mounts; then
+   verify_mounts && verify_asset_env; then
 
     if [ "$MODE" != "check" ]; then
         mv -f "$TMP/VERSION" "$D/VERSION"
@@ -8288,9 +8428,23 @@ if [ "$COMPOSE_CHANGED" -eq 0 ] &&
 fi
 
 if [ "$MODE" = "check" ]; then
-    log "DAT changes are available; check mode did not apply them"
+    log "DAT or Compose changes are required; check mode did not apply them"
     exit 3
 fi
+
+IMAGE_ID=$(docker inspect -f '{{.Image}}' "$CID") ||
+    die "Cannot determine the running Remnanode image"
+[[ "$IMAGE_ID" =~ ^sha256:[a-f0-9]{64}$ ]] ||
+    die "Unexpected Remnanode image ID"
+[ "$(compose_image_id)" = "$IMAGE_ID" ] ||
+    die "Compose image and running container image differ; reconcile them before updating DAT"
+[ "$(compose_image_id --project-directory /opt/remnanode -f "$TMP/compose.new.yml")" = "$IMAGE_ID" ] ||
+    die "The proposed Compose configuration does not resolve to the running image"
+validate_categories || die "Xray rejected one or more candidate DAT categories"
+[ "$(docker compose ps -q remnanode)" = "$CID" ] ||
+    die "Remnanode changed during preflight"
+[ "$(compose_image_id)" = "$IMAGE_ID" ] ||
+    die "Compose image changed during preflight"
 
 echo "===== CREATE BACKUP ====="
 
@@ -8306,44 +8460,30 @@ done
 
 log "BACKUP: $BACKUP"
 
-rollback() {
-    trap - ERR INT TERM
-    set +e
+printf '%s\n' "$CID" > "$BACKUP/container-id"
+printf '%s\n' "$IMAGE_ID" > "$BACKUP/image-id"
+if verify_mounts; then
+    touch "$BACKUP/managed-mounts"
+fi
 
-    log "===== ROLLBACK START ====="
+pending_stage=$(mktemp "$B/.pending.XXXXXXXX")
+printf '%s\n' "$BACKUP" > "$pending_stage"
+mv -fT -- "$pending_stage" "$PENDING"
 
-    RESTORED=1
-
-    cp -a "$BACKUP/docker-compose.yml" "$C" ||
-        RESTORED=0
-
-    for f in "${FILES[@]}" VERSION; do
-
-        if [ -f "$BACKUP/$f" ]; then
-
-            cp -a "$BACKUP/$f" "$TMP/restore-$f" &&
-            mv -f "$TMP/restore-$f" "$D/$f" ||
-                RESTORED=0
-        else
-            rm -f "$D/$f" || RESTORED=0
-        fi
-    done
-
-    if [ "$RESTORED" -eq 1 ] &&
-       docker compose config -q &&
-       recreate_node &&
-       wait_ready; then
-
-        log "ROLLBACK: Previous configuration restored"
-    else
-        log "CRITICAL: Manual recovery required"
-        log "BACKUP: $BACKUP"
+finish_transaction() {
+    local status=$?
+    trap - EXIT INT TERM
+    if [ -f "$PENDING" ]; then
+        recover_pending || status=1
+        [ "$status" -ne 0 ] || status=1
     fi
-
-    exit 1
+    rm -rf -- "$TMP"
+    exit "$status"
 }
-
-trap 'rollback' ERR INT TERM
+trap finish_transaction EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+sync -f "$B"
 
 echo "===== APPLY GEO FILES ====="
 
@@ -8355,7 +8495,7 @@ if [ "$COMPOSE_CHANGED" -eq 1 ]; then
 
     echo "===== UPDATE DOCKER COMPOSE ====="
 
-    cat "$TMP/compose.new.yml" > "$C"
+    restore_file "$TMP/compose.new.yml" "$C"
 fi
 
 docker compose config -q
@@ -8367,8 +8507,10 @@ python3 -c '
 import sys, yaml
 
 data = yaml.safe_load(sys.stdin)
-
-volumes = data["services"]["remnanode"].get("volumes", [])
+service = data["services"]["remnanode"]
+volumes = service.get("volumes", [])
+if service.get("environment", {}).get("XRAY_LOCATION_ASSET") != "/usr/local/share/xray":
+    sys.exit("ERROR: Effective Compose does not set the requested Xray asset directory")
 
 def matches(volume, source, target):
     if isinstance(volume, str):
@@ -8389,27 +8531,33 @@ for name in ("roscom-geoip.dat", "roscom-geosite.dat"):
 
 log "RECREATE: Remnanode only"
 
-recreate_node || rollback
+recreate_node || die "Compose could not recreate Remnanode"
 
 log "Waiting for stable Xray core"
 
-wait_ready || rollback
+wait_ready || die "Xray did not become stable"
 
-verify_mounts || rollback
+verify_mounts || die "New container DAT mounts or checksums are incorrect"
+verify_image || die "New container image differs from the preflight image"
+verify_asset_env || die "New container does not have the requested Xray asset directory"
 
 mv -f "$TMP/VERSION" "$D/VERSION"
 
-trap - ERR INT TERM
+sync -f "$D"
+sync -f "$C"
+rm -f -- "$PENDING"
 
 log "UPDATED: geoip=$IP_VER geosite=$SITE_VER"
 log "OK: Remnanode and DAT mounts verified"
 log "===== UPDATE COMPLETE ====="
 
 UPDATER
-} > "$S"
+} > "$STAGED_UPDATER"
 
-chmod 755 "$S"
-bash -n "$S"
+chmod 755 "$STAGED_UPDATER"
+bash -n "$STAGED_UPDATER"
+mv -fT -- "$STAGED_UPDATER" "$S"
+STAGED_UPDATER=
 
 echo "===== RANDOM SCHEDULE ====="
 
@@ -8444,7 +8592,9 @@ Type=oneshot
 User=root
 WorkingDirectory=/opt/remnanode
 ExecStart=/usr/local/bin/roscom-geo-update.sh
+ExecStopPost=/usr/local/bin/roscom-geo-update.sh recover
 TimeoutStartSec=40min
+TimeoutStopSec=8min
 SERVICE
 
 echo "===== SYSTEMD TIMER ====="
@@ -8519,7 +8669,7 @@ else
         echo "ERROR: Auto update check failed"
         exit 1
     fi
-    echo "New DAT files appeared during installation; the next scheduled run will apply them."
+    echo "Changes detected during verification; the next scheduled run will check them again."
 fi
 
 AFTER=$(docker compose ps -q remnanode)
@@ -8609,7 +8759,7 @@ tail -20 /var/log/roscom-geo-update.log
 
 echo
 echo "=========================================="
-echo " ROSCOM GEO v3.0: INSTALLATION COMPLETE"
+echo " ROSCOM GEO v3.1: INSTALLATION COMPLETE"
 echo " CUSTOM DAT: INSTALLED"
 echo " EXISTING VOLUMES: PRESERVED"
 echo " AUTOUPDATE: ENABLED"
@@ -8617,10 +8767,24 @@ echo " DAILY SCHEDULE: $SCHEDULE MSK"
 echo "=========================================="
 )
 VPS_SETUP_ROSCOM_GEO
-  if (( rc != 0 )); then
-    echo "Установка DAT завершилась с кодом $rc. Проверьте сообщения выше."
+
+  then
+    rm -f -- "$stage"
+    return 1
   fi
-  return "$rc"
+  if ! bash -n "$stage"; then
+    rm -f -- "$stage"
+    return 1
+  fi
+  if ! systemd-run --unit=roscom-geo-install --property=Type=exec \
+      --property=RuntimeMaxSec=60min --property=TimeoutStopSec=8min \
+      --property="ExecStopPost=/bin/sh -c 'test ! -f /var/backups/roscom-geo/pending || exec /usr/local/bin/roscom-geo-update.sh recover'" \
+      /bin/bash "$stage" "$stage"; then
+    rm -f -- "$stage"
+    return 1
+  fi
+  echo "Установка выполняется в roscom-geo-install.service."
+  echo "Журнал: journalctl -u roscom-geo-install.service -f"
 }
 
 setup_remnanode() {
