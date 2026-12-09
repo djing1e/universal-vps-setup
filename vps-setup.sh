@@ -5700,7 +5700,8 @@ rn_haproxy_pair() {
 # ║  Схема 1:  клиент → ENTRY (haproxy) → EXIT (xray Reality) → сеть    ║
 # ║  Схема 2:  клиент → ENTRY (haproxy) → RELAY (xray Reality,          ║
 # ║            ру-трафик DIRECT) → bridge-ha → EXIT (мост 9998) → сеть  ║
-# ║  Схема 3:  клиент → ENTRY (haproxy) → gost mux/mTLS → EXIT → сеть   ║
+# ║  Схема 3:  клиент → ENTRY (haproxy) → туннель → EXIT → сеть          ║
+# ║            туннель: haproxy TLS (mTLS, рекомендуется) или gost       ║
 # ║            одна ENTRY может вести на несколько EXIT (по SNI)        ║
 # ║            обратный режим: EXIT сама подключается к ENTRY —         ║
 # ║            для EXIT, чей входной IP заблокирован из РФ              ║
@@ -5725,6 +5726,8 @@ GOST_DIR=/etc/gost
 # mux v2 — проверено в проде; v1 давал массовые sD
 MUX="mux.version=2&mux.maxReceiveBuffer=4194304&mux.maxStreamBuffer=1048576&mux.keepaliveInterval=10s"
 TUN_PORT=8443          # порт gost-сервера на EXIT
+TLS_PORT=9443          # порт TLS-входа haproxy на EXIT
+TLS_DIR=/etc/haproxy/tun
 # Перезапуск gost против утечки памяти/сокетов: EXIT в :30, ENTRY через 3 минуты (UTC)
 RESTART_HOURS="01,07,13,19"
 
@@ -5932,6 +5935,9 @@ ufw_finish() {
 PIN_LIST=/etc/pin-rules.list
 install_pin_rules() {
     [ -x /usr/local/sbin/pin-rules.sh ] && [ -f /etc/systemd/system/pin-rules.timer ] && return 0
+    if [ -f /usr/local/sbin/pin-rules.sh ] && ! grep -q 'pin-rules.list' /usr/local/sbin/pin-rules.sh; then
+        PIN_CUSTOM=1; return 0   # свой pin-rules.sh — не перезаписываем
+    fi
     cat > /usr/local/sbin/pin-rules.sh << 'EOF'
 #!/bin/bash
 # Поднимает ACCEPT для IP из /etc/pin-rules.list на верх INPUT (выше DROP блоклистов)
@@ -5979,8 +5985,15 @@ EOF
     systemctl start pin-rules.timer
 }
 
+PIN_CUSTOM=0
 pin_ip() {   # <ip> <комментарий> — пропустить IP выше блоклистов, переживает ребут
     install_pin_rules
+    if [ "$PIN_CUSTOM" = 1 ]; then
+        iptables -C INPUT -s "$1" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s "$1" -j ACCEPT
+        warn "$1 ($2): добавлен в iptables, но у тебя свой /usr/local/sbin/pin-rules.sh —"
+        echo "       впиши туда \"-s $1 -j ACCEPT\", иначе правило пропадёт после ребута"
+        return 0
+    fi
     touch "$PIN_LIST"
     grep -qE "^$1(\s|$)" "$PIN_LIST" || echo "$1  # $2" >> "$PIN_LIST"
     /usr/local/sbin/pin-rules.sh
@@ -6123,12 +6136,17 @@ defaults
 EOF
 }
 
-haproxy_apply() {   # <файл нового конфига> <bind ip или *>
+haproxy_apply() {   # <файл нового конфига> <bind ip или *> [reload]
     haproxy -c -f "$1" >/dev/null 2>&1 || { haproxy -c -f "$1"; die "Ошибка в конфиге haproxy ($1)"; }
     [ -f /etc/haproxy/haproxy.cfg ] && cp /etc/haproxy/haproxy.cfg "/etc/haproxy/haproxy.cfg.bak.$(date +%s)"
     install -m 644 "$1" /etc/haproxy/haproxy.cfg
     systemctl enable haproxy >/dev/null 2>&1
-    systemctl restart haproxy   # restart, а не reload: reload оставляет старый процесс с соединениями
+    if [ "${3:-}" = reload ] && systemctl is-active --quiet haproxy; then
+        # reload: текущие клиенты доживают на старом процессе, новые идут по новому конфигу
+        systemctl reload haproxy
+    else
+        systemctl restart haproxy
+    fi
     sleep 1
     if ss -tlnp | grep -E "[:.]443 " | grep -q haproxy; then
         ok "haproxy слушает ${2}:443 и ${2}:80"
@@ -6657,6 +6675,7 @@ loc_free_idx() {   # первый свободный номер 0..8
 
 loc_mode() { local m; m=$(sed -n 's/^MODE=//p' "$ENTRY_DIR/$1.env" 2>/dev/null); echo "${m:-fwd}"; }
 rev_locs() { local l; for l in $(loc_list); do [ "$(loc_mode "$l")" = rev ] && echo "$l"; done; }
+gost_locs() { local l; for l in $(loc_list); do [ "$(loc_mode "$l")" != tls ] && echo "$l"; done; }
 
 stop_loc_units() {   # <loc> — снять прямые туннели этой EXIT на ENTRY
     local loc="$1" u
@@ -6672,6 +6691,7 @@ stop_loc_units() {   # <loc> — снять прямые туннели этой
 
 REV_CONF="$GOST_DIR/entry/rev.conf"
 ensure_rev_server() {   # gost-rev на ENTRY: принимает обратные туннели от EXIT
+    install_gost
     if [ ! -f "$REV_CONF" ]; then
         echo ""
         echo -e "  ${BLD}Сервер обратных туннелей (один на все обратные EXIT)${RST}"
@@ -6725,6 +6745,7 @@ rev_instructions() {   # <loc>
 
 write_loc_units() {   # <loc> — юниты из env
     local loc="$1"
+    install_gost
     # shellcheck disable=SC1090
     . "$ENTRY_DIR/$loc.env"
     local ifq=""; [ -n "$SRC" ] && ifq="&interface=$SRC"
@@ -6813,12 +6834,17 @@ gen_entry_haproxy() {   # → путь к новому конфигу; учит�
         echo ""
         for loc in $(loc_list); do
             # shellcheck disable=SC1090
-            ( . "$ENTRY_DIR/$loc.env"
+            ( MODE=fwd; . "$ENTRY_DIR/$loc.env"
               echo "backend exit_${loc}"
-              echo "    balance leastconn"
-              for ((p = BASE; p < BASE + N; p++)); do
-                  echo "    server t${p} 127.0.0.1:${p} send-proxy-v2"
-              done
+              if [ "$MODE" = tls ]; then
+                  # шаг 1: PROXY v2 добавляется здесь и уходит на локальный TLS-шаг
+                  echo "    server tls 127.0.0.1:${TLSP} send-proxy-v2"
+              else
+                  echo "    balance leastconn"
+                  for ((p = BASE; p < BASE + N; p++)); do
+                      echo "    server t${p} 127.0.0.1:${p} send-proxy-v2"
+                  done
+              fi
               echo "" )
         done
         echo "frontend http_in"
@@ -6834,11 +6860,28 @@ gen_entry_haproxy() {   # → путь к новому конфигу; учит�
         echo ""
         for loc in $(loc_list); do
             # shellcheck disable=SC1090
-            ( . "$ENTRY_DIR/$loc.env"
+            ( MODE=fwd; . "$ENTRY_DIR/$loc.env"
               hosts=""; [ "$ACME_PP" = 1 ] && hosts=" send-proxy-v2"
+              [ "$MODE" = tls ] && ACME="$TLSA"
               echo "backend acme_${loc}"
               echo "    mode http"
               echo "    server a 127.0.0.1:${ACME}${hosts}"
+              echo "" )
+        done
+        for loc in $(loc_list); do
+            # shellcheck disable=SC1090
+            ( MODE=fwd; . "$ENTRY_DIR/$loc.env"
+              [ "$MODE" = tls ] || exit 0
+              srcq=""; [ -n "${SRC:-}" ] && srcq=" source ${SRC}"
+              tls="ssl crt ${TLS_DIR}/${loc}/client.pem ca-file ${TLS_DIR}/${loc}/ca.crt verify required"
+              echo "# шаг 2: всё, включая PROXY-заголовок, — внутрь TLS до EXIT ${loc}"
+              echo "listen tls_${loc}"
+              echo "    bind 127.0.0.1:${TLSP}"
+              echo "    server ${loc} ${EXIT}:${PORT}${srcq} ${tls} sni str(xray)"
+              echo ""
+              echo "listen tls_${loc}_acme"
+              echo "    bind 127.0.0.1:${TLSA}"
+              echo "    server ${loc} ${EXIT}:${PORT}${srcq} ${tls} sni str(acme)"
               echo "" )
         done
     } > "$cfg"
@@ -6863,10 +6906,15 @@ add_gost_exit() {
     echo "  Selfsteal-домен(ы) этой EXIT — по ним haproxy выбирает, куда слать."
     echo "  DNS этих доменов → клиентский IP ENTRY. Несколько — через пробел."
     while true; do read -rep "  SNI: " sni; [ -n "$sni" ] && break; done
-    echo "  Направление: 1) прямое — ENTRY → EXIT;  2) обратное — EXIT → ENTRY"
-    echo "  (обратное — когда входной IP EXIT заблокирован из РФ: ping есть, TCP нет)"
+    echo "  Туннель до этой EXIT:"
+    echo "  1) haproxy TLS (mTLS) — рекомендуется: в 2 раза меньше CPU, без утечек памяти"
+    echo "  2) gost прямой   — ENTRY → EXIT, mux поверх mTLS"
+    echo "  3) gost обратный — EXIT → ENTRY (входной IP EXIT заблокирован из РФ)"
     local mode; read -rep "  Выбор [1]: " mode
-    if [ "${mode:-1}" = 2 ]; then add_gost_exit_rev "$loc" "$idx" "$sni"; return; fi
+    case "${mode:-1}" in
+        1) add_tls_exit "$loc" "$idx" "$sni"; return ;;
+        3) add_gost_exit_rev "$loc" "$idx" "$sni"; return ;;
+    esac
     if [ "$(loc_mode "$loc")" = rev ]; then
         local oex; oex=$(sed -n 's/^EXIT=//p' "$ENTRY_DIR/$loc.env")
         ufw delete allow from "$oex" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
@@ -6952,14 +7000,17 @@ remove_gost_exit() {
     echo "  EXIT на этой ENTRY: $(loc_list | xargs)"
     read -rep "  Какую удалить: " loc
     [ -f "$ENTRY_DIR/$loc.env" ] || die "Нет такой: $loc"
-    if [ "$(loc_mode "$loc")" = rev ]; then
-        local ex; ex=$(sed -n 's/^EXIT=//p' "$ENTRY_DIR/$loc.env")
-        ufw delete allow from "$ex" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
-        sed -i "/^${ex}\s/d" "$PIN_LIST" 2>/dev/null
-        iptables -D INPUT -s "$ex" -j ACCEPT 2>/dev/null
-    else
-        stop_loc_units "$loc"
-    fi
+    case "$(loc_mode "$loc")" in
+        rev)
+            local ex; ex=$(sed -n 's/^EXIT=//p' "$ENTRY_DIR/$loc.env")
+            ufw delete allow from "$ex" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
+            sed -i "/^${ex}\s/d" "$PIN_LIST" 2>/dev/null
+            iptables -D INPUT -s "$ex" -j ACCEPT 2>/dev/null ;;
+        tls)
+            stop_loc_units "$loc"   # на случай, если остались gost-юниты от прежнего режима
+            rm -rf "${TLS_DIR:?}/${loc}" ;;
+        *)  stop_loc_units "$loc" ;;
+    esac
     rm -f "$ENTRY_DIR/$loc.env"
     if [ -z "$(rev_locs)" ] && [ -f /etc/systemd/system/gost-rev.service ]; then
         systemctl disable --now gost-rev gost-rev-restart.timer >/dev/null 2>&1
@@ -6976,7 +7027,7 @@ remove_gost_exit() {
 }
 
 setup_gost_entry() {
-    echo -e "\n${BLD}═══ ENTRY (haproxy + gost-туннели) ═══${RST}\n"
+    echo -e "\n${BLD}═══ ENTRY (haproxy + туннели до EXIT) ═══${RST}\n"
     echo "  Адреса ЭТОЙ машины:"; show_ips; echo ""
     local have; have=$(loc_list | xargs)
     [ -n "$have" ] && echo "  Уже настроены EXIT: $have" && echo ""
@@ -6985,7 +7036,7 @@ setup_gost_entry() {
     [ -f "$ENTRY_DIR/haproxy.opts" ] && . "$ENTRY_DIR/haproxy.opts"
     echo "  Адрес для клиентов (на нём haproxy слушает 443/80)."
     echo "  Если у машины два IP — клиентский здесь, EU-адрес укажешь у каждой EXIT."
-    local cur="${BIND_IP:-}" nb
+    local cur="${BIND_IP:-}" nb a
     if [ -n "$cur" ]; then
         ask_own_ip "Клиентский IP [Enter = оставить $cur]" nb 1
         BIND_IP="${nb:-$cur}"
@@ -6998,7 +7049,6 @@ setup_gost_entry() {
     ask_ssh
 
     install_haproxy
-    install_gost
     mkdir -p "$ENTRY_DIR"; chmod 700 "$GOST_DIR" "$ENTRY_DIR"
     printf 'BIND_IP=%s\nOLD_SNI="%s"\n' "$BIND_IP" "${OLD_SNI:-}" > "$ENTRY_DIR/haproxy.opts"
 
@@ -7012,13 +7062,17 @@ setup_gost_entry() {
 
     apply_sysctl
     drop_old_cron
-    install_restart_timer gost-restart 33 "gost-*@*.service gost-*-acme.service"
+    # перезапуск против утечки памяти нужен только gost; haproxy TLS в нём не нуждается
+    if [ -n "$(gost_locs)" ]; then
+        install_restart_timer gost-restart 33 "gost-*@*.service gost-*-acme.service"
+    fi
     # обратные: сервер здесь перезапускается в :30, EXIT переподключаются в :33
     [ -n "$(rev_locs)" ] && install_restart_timer gost-rev-restart 30 "gost-rev.service"
     install_tun_check
 
     local cfg; cfg=$(gen_entry_haproxy)
-    haproxy_apply "$cfg" "${BIND_IP:-*}"; rm -f "$cfg"
+    haproxy_apply "$cfg" "${BIND_IP:-*}" reload; rm -f "$cfg"
+    test_tls_locs
 
     info "Настраиваю ufw..."
     ufw_base
@@ -7033,6 +7087,236 @@ setup_gost_entry() {
     local l; for l in $(rev_locs); do rev_instructions "$l"; done
     entry_footer "${BIND_IP:-$(pub_ip)}"
     echo "   • Состояние туннелей в любой момент: tun-check"
+    leftover_gost_hint
+}
+
+# ══════════════════════════════════════════════════════════════════════
+#   Схема 3, туннель haproxy TLS (mTLS) — без gost
+# ══════════════════════════════════════════════════════════════════════
+#  EXIT:  haproxy слушает <вход>:9443 с TLS и проверкой клиентского сертификата;
+#         SNI "xray" → 127.0.0.1:443, SNI "acme" → 127.0.0.1:80.
+#  ENTRY: backend exit_<loc> добавляет PROXY v2 и отдаёт на 127.0.0.1:<TLSP>,
+#         listen tls_<loc> заворачивает поток (вместе с заголовком) в TLS до EXIT.
+#  Сертификаты: свой CA на EXIT; ENTRY получает ca.crt + client.pem одной строкой.
+
+tls_mkcert() {   # <имя> [san] — ключ ECDSA P-256 + сертификат, подписанный нашим CA
+    local n="$1" san="${2:-}" ext=""
+    openssl ecparam -genkey -name prime256v1 -noout -out "$n.key" 2>/dev/null
+    openssl req -new -key "$n.key" -subj "/CN=$n" -out "$n.csr" 2>/dev/null
+    if [ -n "$san" ]; then printf 'subjectAltName=%s\n' "$san" > "$n.ext"; ext="-extfile $n.ext"; fi
+    # shellcheck disable=SC2086
+    openssl x509 -req -in "$n.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 3650 $ext -out "$n.crt" 2>/dev/null
+    cat "$n.crt" "$n.key" > "$n.pem"
+    rm -f "$n.csr" "$n.ext"
+}
+
+setup_tls_exit() {
+    echo -e "\n${BLD}═══ EXIT (TLS-вход haproxy для ENTRY) ═══${RST}\n"
+    echo "  Remnanode + Caddy/nginx ставятся отдельно (vps-setup.sh → 10 → 1)."
+    echo "  xray должен слушать 443 на 0.0.0.0 или 127.0.0.1 — haproxy отдаёт туда."
+    echo ""
+    echo "  Адреса ЭТОЙ машины:"; show_ips; echo ""
+    local tin eips port a
+    echo "  На каком адресе принимать туннель (входной IP EXIT)."
+    ask_own_ip "Вход EXIT" tin
+    echo "  Исходящие IP всех ENTRY (на двух-IP ENTRY — её «EU»-адрес), через пробел."
+    ask_ip_list "IP ENTRY" eips
+    read -rep "  Порт TLS-входа [Enter = $TLS_PORT]: " port; port="${port:-$TLS_PORT}"
+    [[ "$port" =~ ^[0-9]+$ ]] || die "Порт — число"
+    ask_panel
+    ask_ssh
+    confirm "TLS-вход ${tin}:${port} (mTLS) для: $eips\nSNI xray → 127.0.0.1:443, SNI acme → 127.0.0.1:80\nпанель $PANEL_IP, SSH $SSH_PORT (${SSH_ALLOW:-Anywhere})"
+
+    if ss -tlnp | grep -E "[:.]${port} " | grep -vq haproxy; then die "Порт $port занят другим процессом"; fi
+    if [ -f /etc/haproxy/haproxy.cfg ] && grep -q '^frontend' /etc/haproxy/haproxy.cfg \
+       && ! grep -q 'haproxy-pair-setup: tls-exit' /etc/haproxy/haproxy.cfg; then
+        warn "На этой машине уже есть свой /etc/haproxy/haproxy.cfg — он будет заменён (копия .bak)"
+        read -rep "  Продолжить? [y/N]: " a; [[ "${a,,}" == y* ]] || exit 0
+    fi
+    install_haproxy
+
+    mkdir -p "$TLS_DIR"; chmod 700 "$TLS_DIR"
+    (
+        cd "$TLS_DIR" || exit 1
+        if [ ! -f ca.crt ]; then
+            openssl ecparam -genkey -name prime256v1 -noout -out ca.key 2>/dev/null
+            openssl req -x509 -new -key ca.key -days 3650 -subj "/CN=tun-ca" -out ca.crt 2>/dev/null
+        fi
+        # имя EXIT в сертификате = SNI, которые шлёт ENTRY (xray/acme), иначе verify не пройдёт
+        tls_mkcert exit "DNS:exit,DNS:xray,DNS:acme"
+        [ -f client.pem ] || tls_mkcert client
+        chmod 600 ./*.key ./*.pem
+    ) || die "Не удалось выпустить сертификаты"
+    ok "Сертификаты: $TLS_DIR (CA сохраняется при повторном запуске)"
+
+    local cfg; cfg=$(mktemp)
+    {
+        echo "# haproxy-pair-setup: tls-exit"
+        haproxy_head
+        echo "frontend tls_in"
+        echo "    bind ${tin}:${port} ssl crt ${TLS_DIR}/exit.pem ca-file ${TLS_DIR}/ca.crt verify required"
+        echo "    use_backend acme if { ssl_fc_sni -i acme }"
+        echo "    default_backend xray"
+        echo ""
+        echo "backend xray"
+        echo "    server x 127.0.0.1:443"
+        echo ""
+        echo "backend acme"
+        echo "    server a 127.0.0.1:80"
+        echo ""
+    } > "$cfg"
+    haproxy -c -f "$cfg" >/dev/null 2>&1 || { haproxy -c -f "$cfg"; die "Ошибка в конфиге haproxy"; }
+    [ -f /etc/haproxy/haproxy.cfg ] && cp /etc/haproxy/haproxy.cfg "/etc/haproxy/haproxy.cfg.bak.$(date +%s)"
+    install -m 644 "$cfg" /etc/haproxy/haproxy.cfg; rm -f "$cfg"
+    systemctl enable haproxy >/dev/null 2>&1
+    if systemctl is-active --quiet haproxy; then systemctl reload haproxy; else systemctl restart haproxy; fi
+
+    apply_sysctl
+    local ip
+    for ip in $eips; do fix_vpsguard "$ip"; done
+    info "Настраиваю ufw..."
+    ufw_base
+    for ip in $eips; do
+        ufw allow from "$ip" to any port "$port" proto tcp comment 'tls-entry' >/dev/null
+    done
+    ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'panel' >/dev/null
+    ufw_close_public 443 80 2222 "$port"
+    ufw_finish
+    pin_ip "$PANEL_IP" panel
+    for ip in $eips; do pin_ip "$ip" tls-entry; done
+
+    echo ""
+    info "Состояние:"
+    sleep 1
+    check_listen "$port" "haproxy TLS"
+    [ "$(tcp_probe 127.0.0.1 443)" = open ] && ok "127.0.0.1:443 — xray доступен" \
+        || warn "127.0.0.1:443 закрыт — у inbound задан listen на внешний IP? Убери его"
+    [ "$(tcp_probe 127.0.0.1 80)" = open ] && ok "127.0.0.1:80 — ACME доступен" \
+        || warn "127.0.0.1:80 закрыт — сертификат через туннель не выпустится"
+    check_listen 2222 "API ноды"
+    systemctl list-units --plain --no-legend 'gost-tunnel*' 2>/dev/null | grep -q . \
+        && info "gost на этой машине ещё работает — после перевода ENTRY: меню 4 → «Убрать gost»"
+
+    reality_footer EXIT "127.0.0.1"
+    echo ""
+    echo -e "  ${BLD}Для ENTRY:${RST} вход ${tin}, порт ${port}, строка сертификатов (одна строка целиком):"
+    echo ""
+    (cd "$TLS_DIR" && tar czf - ca.crt client.pem | base64 -w0); echo
+    echo ""
+    echo "  Строку не пересылай в открытых чатах: это ключ доступа к туннелю."
+    hr
+}
+
+add_tls_exit() {   # <loc> <idx> <sni> — на ENTRY
+    local loc="$1" idx="$2" sni="$3" ex port b src a acme_pp tmp old oex=""
+    old=$(loc_mode "$loc"); [ -f "$ENTRY_DIR/$loc.env" ] || old=""
+    [ "$old" = rev ] && oex=$(sed -n 's/^EXIT=//p' "$ENTRY_DIR/$loc.env")
+    ask_ip "Вход EXIT (TLS)" ex
+    read -rep "  Порт TLS на EXIT [Enter = $TLS_PORT]: " port; port="${port:-$TLS_PORT}"
+    [[ "$port" =~ ^[0-9]+$ ]] || die "Порт — число"
+    tmp=$(mktemp -d)
+    while true; do
+        read -rep "  Строка сертификатов (как показал EXIT): " b
+        b=$(printf '%s' "$b" | tr -d ' \r\n')
+        rm -rf "${tmp:?}"/*
+        if printf '%s' "$b" | base64 -d 2>/dev/null | tar xzf - -C "$tmp" 2>/dev/null \
+           && openssl x509 -in "$tmp/ca.crt" -noout 2>/dev/null \
+           && openssl x509 -in "$tmp/client.pem" -noout 2>/dev/null \
+           && openssl pkey -in "$tmp/client.pem" -noout 2>/dev/null; then
+            break
+        fi
+        warn "Строка повреждена — скопируй её целиком, одной строкой"
+    done
+    echo "  Исходящий IP к этой EXIT (если у ENTRY отдельный «EU»-адрес). Enter — по маршруту."
+    ask_own_ip "IP источника" src 1
+    echo "  Selfsteal на EXIT: nginx (ждёт PROXY v2 на 80) или Caddy (без него)?"
+    read -rep "  nginx на EXIT? [y/N]: " a; acme_pp=0; [[ "${a,,}" == y* ]] && acme_pp=1
+    local tlsp=$((21441 + idx)) tlsa=$((21081 + idx))
+    if ss -tlnp | grep -E "127.0.0.1:(${tlsp}|${tlsa}) " | grep -vq haproxy; then
+        rm -rf "$tmp"; die "Порт 127.0.0.1:${tlsp} или :${tlsa} занят другим процессом"
+    fi
+    confirm "EXIT $loc: TLS до ${ex}:${port}, SNI: $sni\nлокальный шаг 127.0.0.1:${tlsp}, ACME 127.0.0.1:${tlsa}\nисточник: ${src:-по маршруту}"
+
+    mkdir -p "$TLS_DIR/$loc"; chmod 700 "$TLS_DIR" "$TLS_DIR/$loc"
+    install -m 600 "$tmp/ca.crt" "$tmp/client.pem" "$TLS_DIR/$loc/"; rm -rf "$tmp"
+    mkdir -p "$ENTRY_DIR"; chmod 700 "$GOST_DIR" "$ENTRY_DIR"
+    cat > "$ENTRY_DIR/$loc.env" << EOF
+IDX=$idx
+MODE=tls
+EXIT=$ex
+PORT=$port
+SNI="$sni"
+SRC=$src
+TLSP=$tlsp
+TLSA=$tlsa
+ACME_PP=$acme_pp
+EOF
+    chmod 600 "$ENTRY_DIR/$loc.env"
+    [ -n "$src" ] && setup_src_route "$src"
+    report_probe "$ex" "$port" open "TLS-вход EXIT, с ${src:-основного IP}" "$src"
+    case "$old" in
+        fwd) info "Прямые gost-туннели $loc пока работают — старые клиенты доживут на них."
+             echo "       Через час: меню 4 → «Убрать gost»." ;;
+        rev) ufw delete allow from "$oex" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
+             info "$loc была обратной — на EXIT останови gost-rev@* (меню 4 → «Убрать gost» там)" ;;
+    esac
+    ok "EXIT $loc: TLS-туннель настроен"
+}
+
+test_tls_locs() {   # после применения конфига — прогон декоя через каждый TLS-туннель
+    local loc d code
+    for loc in $(loc_list); do
+        [ "$(loc_mode "$loc")" = tls ] || continue
+        # shellcheck disable=SC1090
+        ( . "$ENTRY_DIR/$loc.env"; d=${SNI%% *}
+          code=$(curl -sk --haproxy-protocol -o /dev/null -w '%{http_code}' --max-time 10 \
+                 --connect-to "$d:443:127.0.0.1:$TLSP" "https://$d" 2>/dev/null)
+          if [ "$code" = 200 ]; then ok "TLS-туннель $loc: декой $d отвечает 200"
+          else warn "TLS-туннель $loc: декой $d → ${code:-нет ответа}. journalctl -u haproxy -n 5 (ищи tls_$loc)"
+          fi )
+    done
+}
+
+leftover_gost_hint() {
+    local loc n=0
+    for loc in $(loc_list); do
+        [ "$(loc_mode "$loc")" = tls ] || continue
+        systemctl list-units --plain --no-legend "gost-${loc}@*" 2>/dev/null | grep -q . && n=1
+    done
+    [ "$n" = 1 ] && echo "   • У EXIT в режиме TLS ещё работают старые gost-туннели — через час: меню 4 → «Убрать gost»"
+}
+
+cleanup_gost() {   # убрать gost после перехода на TLS (ENTRY или EXIT)
+    echo ""
+    local loc u ip any=0
+    if [ -d "$ENTRY_DIR" ] && [ -n "$(loc_list)" ]; then
+        for loc in $(loc_list); do
+            [ "$(loc_mode "$loc")" = tls ] || continue
+            systemctl list-units --plain --no-legend --all "gost-${loc}@*" "gost-${loc}-acme*" 2>/dev/null | grep -q . || continue
+            stop_loc_units "$loc"; ok "ENTRY: gost-туннели $loc сняты"; any=1
+        done
+        if [ -z "$(gost_locs)" ]; then
+            systemctl disable --now gost-restart.timer gost-rev-restart.timer >/dev/null 2>&1
+            [ -f /etc/systemd/system/gost-rev.service ] && systemctl disable --now gost-rev >/dev/null 2>&1
+        fi
+    fi
+    # EXIT: gost-сервер и обратные клиенты
+    for u in $(systemctl list-units --plain --no-legend --all 'gost-tunnel*' 'gost-rev@*' 'gost-rev-acme*' 2>/dev/null | awk '{print $1}'); do
+        systemctl disable --now "$u" >/dev/null 2>&1; any=1
+    done
+    systemctl disable --now gost-tunnel.service >/dev/null 2>&1
+    if [ -f "$GOST_DIR/server.env" ]; then
+        # shellcheck disable=SC1090
+        for ip in $(. "$GOST_DIR/server.env"; echo "$ENTRY_IPS"); do
+            ufw delete allow from "$ip" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
+        done
+        systemctl disable --now gost-restart.timer >/dev/null 2>&1
+        ok "EXIT: gost-сервер остановлен, $TUN_PORT закрыт"; any=1
+    fi
+    [ -f /etc/cron.d/gost-restart ] && rm -f /etc/cron.d/gost-restart
+    systemctl daemon-reload
+    [ "$any" = 1 ] || info "gost здесь не найден"
+    pgrep -c gost >/dev/null 2>&1 && warn "Процессы gost ещё есть: pgrep -a gost" || ok "gost не осталось"
 }
 
 # ── tun-check: сводка по туннелям и обрывам ─────────────────────────
@@ -7043,8 +7327,15 @@ install_tun_check() {
 SINCE="${1:-1 hour ago}"
 for f in /etc/gost/entry/*.env; do
     [ -f "$f" ] || continue
-    loc=$(basename "$f" .env); MODE=fwd; . "$f"
-    if [ "$MODE" = rev ]; then
+    loc=$(basename "$f" .env); MODE=fwd; SRC=""; . "$f"
+    if [ "$MODE" = tls ]; then
+        est=$(ss -tn state established "( dport = :${PORT} )" dst "$EXIT" 2>/dev/null | tail -n +2 | wc -l)
+        lst=$(ss -tlnp 2>/dev/null)
+        echo "$lst" | grep -q "127.0.0.1:${TLSP} .*haproxy" && st=ok || st="НЕ СЛУШАЕТ"
+        printf "  %-5s %-7s %-16s TLS-соединений %4d  локальный шаг 127.0.0.1:%s %s  источник %s\n" \
+            "$loc" "tls" "$EXIT:$PORT" "$est" "$TLSP" "$st" "${SRC:-по маршруту}"
+        continue
+    elif [ "$MODE" = rev ]; then
         lst=$(ss -tlnp 2>/dev/null)
         act=0; for ((p = BASE; p < BASE + N; p++)); do echo "$lst" | grep -q "127.0.0.1:${p} .*gost" && act=$((act + 1)); done
         est=$(ss -tn state established "( sport = :8443 )" dst "$EXIT" 2>/dev/null | tail -n +2 | wc -l)
@@ -7067,7 +7358,7 @@ echo "  Обрывы haproxy с: $SINCE  (SD — плохо; sD/cD — прос�
 journalctl -u haproxy --since "$SINCE" --no-pager -o cat 2>/dev/null | awk '
     { be=""; fl="";
       for (i = 1; i <= NF; i++) {
-          if ($i ~ /^(exit|acme|next)_?[a-z0-9]*\//) { split($i, a, "/"); be = a[1] }
+          if ($i ~ /^(exit|acme|next|tls)_?[a-z0-9_]*\//) { split($i, a, "/"); be = a[1] }
           if (be != "" && fl == "" && $i ~ /^[-A-Za-z][-A-Za-z]$/ && i > 3) fl = $i
       }
       if (be != "" && fl != "") c[be" "fl]++ }
@@ -7098,9 +7389,9 @@ echo ""
 echo "  2) ENTRY → RELAY → EXIT"
 echo "     клиент → haproxy → Reality на relay (ру-трафик выходит тут) → мост → EU"
 echo ""
-echo "  3) ENTRY → EXIT через gost-туннель (mux поверх mTLS)"
-echo "     адрес EXIT не светится клиентским трафиком; одна ENTRY — несколько EXIT по SNI;"
-echo "     обратный режим — если входной IP EXIT заблокирован из РФ"
+echo "  3) ENTRY → EXIT через шифрованный туннель"
+echo "     haproxy TLS (рекомендуется) или gost; одна ENTRY — несколько EXIT по SNI;"
+echo "     gost обратный — если входной IP EXIT заблокирован из РФ"
 echo ""
 echo "  4) Служебное"
 echo ""
@@ -7127,12 +7418,14 @@ case "$CH" in
             3) setup_entry 2 ;;
         esac ;;
     3)
-        pick_role "Схема 3: ENTRY → gost → EXIT" \
-            "EXIT  — прямой: gost-сервер (первой, выдаст пароль) / обратный: подключается к ENTRY (после ENTRY)" \
-            "ENTRY — haproxy + туннели (добавить / изменить EXIT, прямой или обратный)"
+        pick_role "Схема 3: ENTRY → туннель → EXIT" \
+            "EXIT  — TLS-вход haproxy (рекомендуется; первой, выдаст строку сертификатов)" \
+            "EXIT  — gost: прямой (первой, выдаст пароль) / обратный (после ENTRY)" \
+            "ENTRY — haproxy + туннели (добавить / изменить EXIT)"
         case "$ROLE" in
-            1) setup_gost_exit ;;
-            2) setup_gost_entry ;;
+            1) setup_tls_exit ;;
+            2) setup_gost_exit ;;
+            3) setup_gost_entry ;;
         esac ;;
     4)
         pick_role "Служебное" \
@@ -7140,8 +7433,9 @@ case "$CH" in
             "Лимиты ядра (sysctl)" \
             "Закрепить IP выше блоклистов (панель, сосед)" \
             "Состояние gost-туннелей (tun-check)" \
-            "Удалить EXIT с gost-ENTRY" \
-            "Source-routing для второго IP"
+            "Удалить EXIT с ENTRY" \
+            "Source-routing для второго IP" \
+            "Убрать gost (после перехода на TLS; ENTRY или EXIT)"
         case "$ROLE" in
             1) setup_bridge_ha ;;
             2) apply_sysctl ;;
@@ -7149,6 +7443,7 @@ case "$CH" in
             4) [ -x /usr/local/bin/tun-check ] || install_tun_check; /usr/local/bin/tun-check ;;
             5) remove_gost_exit ;;
             6) ask_own_ip "Второй IP этой машины" SRCIP; setup_src_route "$SRCIP" ;;
+            7) cleanup_gost ;;
         esac ;;
     *) exit 0 ;;
 esac
