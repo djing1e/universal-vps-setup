@@ -10,6 +10,7 @@
 # КОНФИГУРАЦИЯ — измени под себя
 # =====================================
 DEFAULT_SSH_PORT=62152
+TERMIX_WEBLAB_IP=82.148.16.77
 
 # Interactive prompts use Bash Readline (-e) so both Backspace encodings
 # (Ctrl-H / 0x08 and DEL / 0x7f) delete the preceding character over SSH.
@@ -849,6 +850,7 @@ do_ufw_setup() {
         return 1
     fi
     ufw allow "${UFW_SSH_PORT}/tcp" || return 1
+    ufw allow from "$TERMIX_WEBLAB_IP" to any port 62152 proto tcp || return 1
     ufw default deny incoming || return 1
     ufw default allow outgoing || return 1
 
@@ -948,7 +950,7 @@ do_fail2ban() {
 bantime  = ${BANTIME}
 findtime = ${FINDTIME}
 maxretry = ${MAXRETRY}
-ignoreip = 127.0.0.1/8 ::1
+ignoreip = 127.0.0.1/8 ::1 ${TERMIX_WEBLAB_IP}
 
 [sshd]
 enabled  = true
@@ -1543,6 +1545,16 @@ EOF
         return 1
     fi
     echo "✓ SSH parser crowdsecurity/sshd-logs установлен."
+
+    install -d -m 0755 /etc/crowdsec/parsers/s02-enrich || return 1
+    cat > /etc/crowdsec/parsers/s02-enrich/zz-termix-weblab.yaml <<EOF || return 1
+name: local/termix-weblab
+description: "Termix WebLab allowlist"
+whitelist:
+  reason: "Termix WebLab administration"
+  ip:
+    - "${TERMIX_WEBLAB_IP}"
+EOF
 
     if ! crowdsec -t; then
         echo "ОШИБКА: проверка конфигурации CrowdSec не пройдена."
@@ -12346,6 +12358,10 @@ ad_install() {
     # whitelist + авто-IP текущей SSH-сессии
     local admin_ip; admin_ip="$(ad_ssh_client_ip || true)"
     ad_parse_wl "${wl}${admin_ip:+,$admin_ip}"
+    case " ${AD_WL4//,/} " in
+        *" $TERMIX_WEBLAB_IP "*|*" $TERMIX_WEBLAB_IP/32 "*) ;;
+        *) AD_WL4+="${AD_WL4:+, }$TERMIX_WEBLAB_IP" ;;
+    esac
     [ -n "$admin_ip" ] && rn_info "Авто-whitelist твоего SSH-IP: $admin_ip"
 
     local WAN; WAN="$(kt_default_iface || true)"
