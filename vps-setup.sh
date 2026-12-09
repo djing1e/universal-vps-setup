@@ -5934,10 +5934,10 @@ ufw_finish() {
 # обновления блоклистов и раз в 10 минут.
 PIN_LIST=/etc/pin-rules.list
 install_pin_rules() {
-    [ -x /usr/local/sbin/pin-rules.sh ] && [ -f /etc/systemd/system/pin-rules.timer ] && return 0
     if [ -f /usr/local/sbin/pin-rules.sh ] && ! grep -q 'pin-rules.list' /usr/local/sbin/pin-rules.sh; then
         PIN_CUSTOM=1; return 0   # свой pin-rules.sh — не перезаписываем
     fi
+    [ -x /usr/local/sbin/pin-rules.sh ] && [ -f /etc/systemd/system/pin-rules.timer ] && return 0
     cat > /usr/local/sbin/pin-rules.sh << 'EOF'
 #!/bin/bash
 # Поднимает ACCEPT для IP из /etc/pin-rules.list на верх INPUT (выше DROP блоклистов)
@@ -5986,13 +5986,58 @@ EOF
 }
 
 PIN_CUSTOM=0
+pin_custom_rule() {   # <файл> <правило>
+    local f="$1" r="$2" tmp
+    [ -f "$f" ] && [ ! -L "$f" ] && bash -n "$f" || return 1
+    tmp=$(mktemp "${f}.XXXXXX") || return 1
+    if awk -v rule="$r" '
+        /^[[:space:]]*RULES=\(/ {
+            arrays++
+            if ($0 ~ /^[[:space:]]*RULES=\([[:space:]]*(#.*)?$/) {
+                print
+                multiline = 1
+                next
+            }
+            if ($0 ~ /^[[:space:]]*RULES=\(([[:space:]]*"[^"]*")*[[:space:]]*\)[[:space:]]*(#.*)?$/) {
+                if (!index($0, "\"" rule "\"")) {
+                    match($0, /\)[[:space:]]*(#.*)?$/)
+                    $0 = substr($0, 1, RSTART-1) " \"" rule "\" " substr($0, RSTART)
+                }
+                matched++
+            }
+        }
+        multiline && /^[[:space:]]*\)[[:space:]]*(#.*)?$/ {
+            if (!present) print "  \"" rule "\""
+            matched++
+            multiline = 0
+        }
+        multiline && /^[[:space:]]*"/ && index($0, "\"" rule "\"") { present = 1 }
+        { print }
+        END { if (arrays != 1 || matched != 1) exit 1 }
+    ' "$f" > "$tmp" && bash -n "$tmp" &&
+       chmod --reference="$f" "$tmp" && chown --reference="$f" "$tmp" &&
+       mv -fT -- "$tmp" "$f"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
 pin_ip() {   # <ip> <комментарий> — пропустить IP выше блоклистов, переживает ребут
     install_pin_rules
     if [ "$PIN_CUSTOM" = 1 ]; then
+        local f=/usr/local/sbin/pin-rules.sh r="-s $1 -j ACCEPT"
+        if pin_custom_rule "$f" "$r"; then
+            if bash "$f" >/dev/null 2>&1; then
+                ok "$1 ($2) — закреплён в $f"
+            else
+                warn "$1 ($2) — правило записано, но $f завершился с ошибкой"
+            fi
+        else
+            warn "$1 ($2): впиши «$r» в $f вручную для сохранения после ребута"
+        fi
         iptables -C INPUT -s "$1" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -s "$1" -j ACCEPT
-        warn "$1 ($2): добавлен в iptables, но у тебя свой /usr/local/sbin/pin-rules.sh —"
-        echo "       впиши туда \"-s $1 -j ACCEPT\", иначе правило пропадёт после ребута"
-        return 0
+        return $?
     fi
     touch "$PIN_LIST"
     grep -qE "^$1(\s|$)" "$PIN_LIST" || echo "$1  # $2" >> "$PIN_LIST"
@@ -6082,7 +6127,7 @@ Description=Restart gost units ($3) against memory/socket leak
 
 [Service]
 Type=oneshot
-ExecStart=/bin/systemctl restart $3
+ExecStart=/bin/systemctl try-restart $3
 EOF
     cat > "/etc/systemd/system/$1.timer" << EOF
 [Unit]
@@ -7081,6 +7126,9 @@ setup_gost_entry() {
     local cfg; cfg=$(gen_entry_haproxy)
     haproxy_apply "$cfg" "${BIND_IP:-*}" reload; rm -f "$cfg"
     test_tls_locs
+    if gost_present && [ -n "$(loc_list)" ] && [ "$(gost_locs | wc -l)" -lt "$(loc_list | wc -l)" ]; then
+        install_gost_retire entry || warn "Не удалось запустить gost-retire.timer"
+    fi
 
     info "Настраиваю ufw..."
     ufw_base
@@ -7202,8 +7250,10 @@ setup_tls_exit() {
     [ "$(tcp_probe 127.0.0.1 80)" = open ] && ok "127.0.0.1:80 — ACME доступен" \
         || warn "127.0.0.1:80 закрыт — сертификат через туннель не выпустится"
     check_listen 2222 "API ноды"
-    systemctl list-units --plain --no-legend 'gost-tunnel*' 2>/dev/null | grep -q . \
-        && info "gost на этой машине ещё работает — после перевода ENTRY: меню 4 → «Убрать gost»"
+    if gost_present; then
+        info "gost на этой машине ещё работает — после перевода ENTRY на TLS он уберётся сам"
+        install_gost_retire exit || warn "Не удалось запустить gost-retire.timer"
+    fi
 
     reality_footer EXIT "127.0.0.1"
     echo ""
@@ -7216,9 +7266,8 @@ setup_tls_exit() {
 }
 
 add_tls_exit() {   # <loc> <idx> <sni> — на ENTRY
-    local loc="$1" idx="$2" sni="$3" ex port b src a acme_pp tmp old oex=""
+    local loc="$1" idx="$2" sni="$3" ex port b src a acme_pp tmp old
     old=$(loc_mode "$loc"); [ -f "$ENTRY_DIR/$loc.env" ] || old=""
-    [ "$old" = rev ] && oex=$(sed -n 's/^EXIT=//p' "$ENTRY_DIR/$loc.env")
     ask_ip "Вход EXIT (TLS)" ex
     read -rep "  Порт TLS на EXIT [Enter = $TLS_PORT]: " port; port="${port:-$TLS_PORT}"
     [[ "$port" =~ ^[0-9]+$ ]] || die "Порт — число"
@@ -7263,10 +7312,8 @@ EOF
     [ -n "$src" ] && setup_src_route "$src"
     report_probe "$ex" "$port" open "TLS-вход EXIT, с ${src:-основного IP}" "$src"
     case "$old" in
-        fwd) info "Прямые gost-туннели $loc пока работают — старые клиенты доживут на них."
-             echo "       Через час: меню 4 → «Убрать gost»." ;;
-        rev) ufw delete allow from "$oex" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
-             info "$loc была обратной — на EXIT останови gost-rev@* (меню 4 → «Убрать gost» там)" ;;
+        fwd) info "Прямые gost-туннели $loc пока работают — старые клиенты доживут на них, потом gost уберётся сам." ;;
+        rev) info "$loc была обратной — gost-rev здесь и на EXIT уберутся сами, когда старые сессии закончатся." ;;
     esac
     ok "EXIT $loc: TLS-туннель настроен"
 }
@@ -7291,40 +7338,248 @@ leftover_gost_hint() {
         [ "$(loc_mode "$loc")" = tls ] || continue
         systemctl list-units --plain --no-legend "gost-${loc}@*" 2>/dev/null | grep -q . && n=1
     done
-    [ "$n" = 1 ] && echo "   • У EXIT в режиме TLS ещё работают старые gost-туннели — через час: меню 4 → «Убрать gost»"
+    [ "$n" = 1 ] && echo "   • Старые gost-туннели доживают на открытых соединениях и уберутся сами (journalctl -t gost-retire)"
 }
 
-cleanup_gost() {   # убрать gost после перехода на TLS (ENTRY или EXIT)
+cleanup_gost() {   # убрать gost сразу, не дожидаясь автоуборки (ENTRY или EXIT)
+    local a=""
     echo ""
-    local loc u ip any=0
-    if [ -d "$ENTRY_DIR" ] && [ -n "$(loc_list)" ]; then
-        for loc in $(loc_list); do
-            [ "$(loc_mode "$loc")" = tls ] || continue
-            systemctl list-units --plain --no-legend --all "gost-${loc}@*" "gost-${loc}-acme*" 2>/dev/null | grep -q . || continue
-            stop_loc_units "$loc"; ok "ENTRY: gost-туннели $loc сняты"; any=1
-        done
-        if [ -z "$(gost_locs)" ]; then
-            systemctl disable --now gost-restart.timer gost-rev-restart.timer >/dev/null 2>&1
-            [ -f /etc/systemd/system/gost-rev.service ] && systemctl disable --now gost-rev >/dev/null 2>&1
+    if ! gost_present; then info "gost здесь не найден"; return 0; fi
+    if [ -d "$ENTRY_DIR" ] && [ -n "$(gost_locs)" ]; then
+        warn "На этой ENTRY ещё есть EXIT на gost: $(gost_locs | xargs) — их туннели тоже остановятся"
+        read -rep "  Всё равно убрать весь gost? [y/N]: " a; [[ "${a,,}" == y* ]] || return 0
+    else
+        read -rep "  Остановить gost сейчас, включая открытые сессии? [y/N]: " a
+        [[ "${a,,}" == y* ]] || return 0
+    fi
+    install_gost_retire manual || return 1
+    /usr/local/sbin/gost-retire.sh --force
+}
+
+# ── Автоуборка gost после перехода на haproxy TLS ───────────────────
+install_gost_retire() {
+    local role="$1" timer tmp
+    tmp=$(mktemp /usr/local/sbin/.gost-retire.XXXXXX) || return 1
+    cat > "$tmp" << 'EOF'
+#!/bin/bash
+ST=/var/lib/gost-retire
+CFG=/etc/haproxy/haproxy.cfg
+UNITS=/etc/systemd/system
+ENTRY_DIR=/etc/gost/entry
+PIN=/usr/local/sbin/pin-rules.sh
+umask 077
+mkdir -p "$ST" || exit 1
+exec 9>"$ST/lock" || exit 1
+flock -n 9 || exit 0
+
+log() { logger -t gost-retire -- "$*"; echo "$*"; }
+unit_of() { sed -nE 's|.*/([^/]+\.service)(/.*)?$|\1|p' "/proc/$1/cgroup" 2>/dev/null | tail -1; }
+managed_unit() {
+    local unit="$1" file
+    case "$unit" in
+        gost-*@*.service)
+            file="$UNITS/${unit%@*}@.service"
+            [ -f "$UNITS/$unit" ] && file="$UNITS/$unit"
+            ;;
+        gost*.service) file="$UNITS/$unit" ;;
+        *) return 1 ;;
+    esac
+    grep -qE '^ExecStart=/usr/local/bin/gost[[:space:]]' "$file" 2>/dev/null
+}
+
+retire_unit() {
+    local unit="$1"
+    if systemctl disable --now "$unit" >/dev/null 2>&1; then
+        rm -f "$ST/$unit.unused"
+        log "$unit: остановлен"
+    else
+        log "$unit: остановка не удалась"
+        return 1
+    fi
+}
+
+remember_8443() {
+    local pid="$1"
+    if awk -v pid="pid=$pid," '$4 ~ /:8443$/ && index($0, pid) { found = 1 }
+        END { exit !found }' <<< "$listeners"; then
+        touch "$ST/gost-8443"
+    fi
+}
+
+remove_all() {
+    local u rules r file remaining files
+    local -a args
+    for u in gost-restart.timer gost-rev-restart.timer; do
+        if [ -f "$UNITS/$u" ]; then
+            systemctl disable --now "$u" >/dev/null || return 1
+            rm -f "$UNITS/$u" "$UNITS/${u%.timer}.service" || return 1
+        fi
+    done
+    files=$(systemctl list-unit-files --no-legend 'gost*.service') || return 1
+    while read -r u _; do
+        [[ "$u" == *@?*.service ]] && managed_unit "$u" || continue
+        retire_unit "$u" || return 1
+    done <<< "$files"
+    for file in "$UNITS"/gost*.service; do
+        u=${file##*/}
+        managed_unit "$u" || continue
+        if [[ "$u" != *@.service ]]; then
+            retire_unit "$u" || return 1
+        fi
+        rm -f "$file" || return 1
+    done
+    for file in "$ENTRY_DIR"/*.env; do
+        [ -f "$file" ] || continue
+        u=${file##*/}; u="gost-${u%.env}.target"
+        [ -f "$UNITS/$u" ] || continue
+        systemctl disable --now "$u" >/dev/null || return 1
+        rm -f "$UNITS/$u" || return 1
+        rmdir "$UNITS/$u.wants" 2>/dev/null || true
+    done
+    rm -f /etc/cron.d/gost-restart "$ENTRY_DIR/rev.conf" || return 1
+
+    remaining=$(ss -Htln 2>/dev/null) || return 1
+    # Сохраняем правила, если :8443 теперь используется другим сервисом.
+    if ! awk '$4 ~ /:8443$/ {found=1} END {exit !found}' <<< "$remaining"; then
+        if command -v ufw >/dev/null; then
+            rules=$(LC_ALL=C ufw status numbered) || return 1
+            while read -r r; do
+                [ -n "$r" ] || continue
+                ufw --force delete "$r" >/dev/null || return 1
+            done < <(sed -nE 's/^\[ *([0-9]+)\][^#]+# gost-(entry|rev)([[:space:]].*)?$/\1/p' <<< "$rules" | sort -rn)
+        fi
+        if [ -f "$ST/gost-8443" ]; then
+            rules=$(iptables -S INPUT) || return 1
+            while read -r -a args; do
+                [ "${#args[@]}" -gt 0 ] || continue
+                iptables -D "${args[@]:1}" || return 1
+            done < <(grep -E '^-A INPUT .+ -p tcp -m tcp --dport 8443 -j ACCEPT$|^-A INPUT -p tcp -m tcp --dport 8443 -j ACCEPT$' <<< "$rules")
+            if [ -f "$PIN" ] && [ ! -L "$PIN" ]; then
+                file=$(mktemp "${PIN}.XXXXXX") || return 1
+                if sed -E '/^[[:space:]]*"(-[^"]* )?--dport 8443 -j ACCEPT"[[:space:]]*$/d' "$PIN" > "$file" &&
+                    bash -n "$file" && chmod --reference="$PIN" "$file" &&
+                    chown --reference="$PIN" "$file" && mv -fT -- "$file" "$PIN"; then
+                    :
+                else
+                    rm -f "$file"; return 1
+                fi
+            fi
         fi
     fi
-    # EXIT: gost-сервер и обратные клиенты
-    for u in $(systemctl list-units --plain --no-legend --all 'gost-tunnel*' 'gost-rev@*' 'gost-rev-acme*' 2>/dev/null | awk '{print $1}'); do
-        systemctl disable --now "$u" >/dev/null 2>&1; any=1
-    done
-    systemctl disable --now gost-tunnel.service >/dev/null 2>&1
-    if [ -f "$GOST_DIR/server.env" ]; then
-        # shellcheck disable=SC1090
-        for ip in $(. "$GOST_DIR/server.env"; echo "$ENTRY_IPS"); do
-            ufw delete allow from "$ip" to any port "$TUN_PORT" proto tcp >/dev/null 2>&1
-        done
-        systemctl disable --now gost-restart.timer >/dev/null 2>&1
-        ok "EXIT: gost-сервер остановлен, $TUN_PORT закрыт"; any=1
+    systemctl daemon-reload || return 1
+    if [ -f "$UNITS/gost-retire.timer" ]; then
+        systemctl disable --now gost-retire.timer >/dev/null || return 1
     fi
-    [ -f /etc/cron.d/gost-restart ] && rm -f /etc/cron.d/gost-restart
-    systemctl daemon-reload
-    [ "$any" = 1 ] || info "gost здесь не найден"
-    pgrep -c gost >/dev/null 2>&1 && warn "Процессы gost ещё есть: pgrep -a gost" || ok "gost не осталось"
+    rm -f "$ST"/*.unused "$ST/gost-8443"
+    log "gost убран полностью"
+}
+
+role=${1:-}
+case "$role" in
+    entry|exit) systemctl is-active --quiet haproxy && [ -s "$CFG" ] ||
+        { log "HAProxy недоступен, пропускаю проверку"; exit 1; } ;;
+    --force) ;;
+    *) exit 2 ;;
+esac
+pids=$(pgrep -x gost)
+case $? in 0|1) ;; *) exit 1 ;; esac
+listeners=$(ss -Htlnp 2>/dev/null) || exit 1
+sessions=$(ss -Htnp state established 2>/dev/null) || exit 1
+
+used=0
+for pid in $pids; do
+    u=$(unit_of "$pid")
+    if ! managed_unit "$u"; then used=1; continue; fi
+    remember_8443 "$pid"
+    if [ "$role" = --force ]; then retire_unit "$u" || exit 1; continue; fi
+    need=0
+    if grep -Fq "pid=$pid," <<< "$sessions"; then
+        need=1
+    elif [ "$role" = entry ]; then
+        for p in $(awk -v pid="pid=$pid," 'index($0, pid) {sub(/^.*:/, "", $4); print $4}' <<< "$listeners"); do
+            case "$p" in ''|*[!0-9]*) continue ;; esac
+            if grep -qE "^[[:space:]]*server[[:space:]]+[^[:space:]]+[[:space:]]+127\\.0\\.0\\.1:$p([[:space:]]|$)" "$CFG"; then
+                need=1
+                break
+            fi
+        done
+        if [ "$u" = gost-rev.service ] && grep -qs '^MODE=rev$' "$ENTRY_DIR"/*.env; then need=1; fi
+    fi
+    if [ "$need" = 1 ]; then
+        rm -f "$ST/$u.unused"
+        used=1
+    elif [ "$role" = entry ] && [ -f "$ST/$u.unused" ]; then
+        retire_unit "$u" || exit 1
+    else
+        touch "$ST/$u.unused"
+    fi
+done
+
+if [ "$role" = --force ]; then
+    if pgrep -x gost >/dev/null; then log "Есть процессы gost вне управляемых юнитов"; exit 1; fi
+    remove_all
+elif [ "$used" = 1 ] && [ "$role" = exit ]; then
+    rm -f "$ST/all.unused"
+elif [ "$used" = 0 ]; then
+    if [ "$role" = entry ]; then
+        for file in "$ENTRY_DIR"/*.env; do
+            [ -f "$file" ] || continue
+            grep -q '^MODE=tls$' "$file" || { rm -f "$ST/all.unused"; exit 0; }
+        done
+    fi
+    if [ ! -f "$ST/all.unused" ]; then
+        touch "$ST/all.unused"
+        log "Нет активных сессий gost, жду следующей проверки"
+    elif [ "$role" = exit ]; then
+        for pid in $pids; do
+            u=$(unit_of "$pid")
+            managed_unit "$u" && retire_unit "$u" || exit 1
+        done
+        pgrep -x gost >/dev/null || remove_all
+    else
+        pgrep -x gost >/dev/null || remove_all
+    fi
+else
+    rm -f "$ST/all.unused"
+fi
+EOF
+    if ! bash -n "$tmp" || ! chmod 755 "$tmp" || ! mv -fT -- "$tmp" /usr/local/sbin/gost-retire.sh; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    [ "$role" = manual ] && return 0
+    # Старые таймеры могли поднять уже остановленные экземпляры.
+    for timer in gost-restart gost-rev-restart; do
+        [ -f "/etc/systemd/system/$timer.service" ] || continue
+        sed -i -E '/^ExecStart=\/bin\/systemctl restart gost/s/ restart / try-restart /' "/etc/systemd/system/$timer.service" || return 1
+    done
+    cat > /etc/systemd/system/gost-retire.service << EOF
+[Unit]
+Description=Remove idle gost tunnels after the switch to HAProxy TLS
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gost-retire.sh $role
+EOF
+    cat > /etc/systemd/system/gost-retire.timer << 'EOF'
+[Unit]
+Description=Check whether gost is still needed
+
+[Timer]
+OnActiveSec=1h
+OnUnitInactiveSec=30min
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload &&
+        systemctl enable --now gost-retire.timer >/dev/null || return 1
+    ok "gost: первая проверка через час, затем каждые 30 минут. Журнал: journalctl -t gost-retire"
+}
+
+gost_present() {
+    pgrep -x gost >/dev/null ||
+        systemctl list-unit-files --no-legend 'gost*' 2>/dev/null | grep -v '^gost-retire' | grep -q .
 }
 
 # ── tun-check: сводка по туннелям и обрывам ─────────────────────────
@@ -7443,7 +7698,7 @@ case "$CH" in
             "Состояние gost-туннелей (tun-check)" \
             "Удалить EXIT с ENTRY" \
             "Source-routing для второго IP" \
-            "Убрать gost (после перехода на TLS; ENTRY или EXIT)"
+            "Убрать gost сразу (после перехода на TLS; ENTRY или EXIT)"
         case "$ROLE" in
             1) setup_bridge_ha ;;
             2) apply_sysctl ;;
