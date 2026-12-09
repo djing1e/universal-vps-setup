@@ -4,8 +4,8 @@ set -euo pipefail
 umask 077
 
 # Pin the payload independently of the mutable bootstrap URL.
-SOURCE_REVISION=3704e231868d5ee1e1585811c77ee41bd8aad6e3
-SCRIPT_SHA256=ff766f216b3652fcba42b49131cefd7869958c62ecff3817c43de5c2a3a8562f
+SOURCE_REVISION=525166e5a4ba4156357711d240b7997ff0e3e1f2
+SCRIPT_SHA256=43c1929d536777dbf46bfc69be5baf12821e4b1874290a915dbc6560f6e017b4
 SOURCE_URL="https://raw.githubusercontent.com/djing1e/universal-vps-setup/${SOURCE_REVISION}/vps-setup.sh"
 TARGET=/usr/local/sbin/vps-setup
 LAUNCHER=/usr/local/bin/vps-setup
