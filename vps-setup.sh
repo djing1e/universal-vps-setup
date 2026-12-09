@@ -6193,10 +6193,16 @@ setup_entry() {
         echo "    server next ${UP_IP}:${UP_PORT} send-proxy-v2"
         echo ""
         echo "frontend http_in"
+        echo "    mode http"
         echo "    bind ${b}:80"
+        echo "    option httplog"
+        echo "    timeout http-request 10s"
+        echo "    # как у обычного сайта: всё на https, кроме проверки сертификата"
+        echo "    http-request redirect scheme https code 301 unless { path_beg /.well-known/acme-challenge/ }"
         echo "    default_backend next_http"
         echo ""
         echo "backend next_http"
+        echo "    mode http"
         echo "    server next ${UP_IP}:${UP_HTTP}${acme_pp}"
         echo ""
     } > "$cfg"
@@ -6852,6 +6858,8 @@ gen_entry_haproxy() {   # → путь к новому конфигу; учит�
         echo "    bind ${b}:80"
         echo "    option httplog"
         echo "    timeout http-request 10s"
+        echo "    # как у обычного сайта: всё на https, кроме проверки сертификата"
+        echo "    http-request redirect scheme https code 301 unless { path_beg /.well-known/acme-challenge/ }"
         for loc in $(loc_list); do
             # shellcheck disable=SC1090
             ( . "$ENTRY_DIR/$loc.env"; echo "    use_backend acme_${loc} if { hdr(host),field(1,:) -i ${SNI} }" )
