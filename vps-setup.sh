@@ -8452,6 +8452,24 @@ geo_require_compose() {
     fi
 }
 
+geo_compose_image_id() {
+    local image
+    image=$(docker compose "$@" config --format json | python3 -c '
+import json, sys
+print(json.load(sys.stdin)["services"]["remnanode"]["image"])
+') || return 1
+    [ -n "$image" ] || return 1
+    docker image inspect -f '{{.Id}}' "$image"
+}
+
+geo_running_image_id() {
+    local cid="$1" image
+    [[ "$cid" =~ ^[a-f0-9]{12,64}$ ]] || return 1
+    image=$(docker inspect -f '{{.Image}}' "$cid") || return 1
+    [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+    printf '%s\n' "$image"
+}
+
 echo "===== ROSCOM GEO INSTALLER v3.0 ====="
 
 cd /opt/remnanode
@@ -8467,8 +8485,6 @@ test -f docker-compose.yml || {
     echo "ERROR: docker-compose.yml not found"
     exit 1
 }
-
-mkdir -p "$D" "$B"
 
 echo "===== DEPENDENCIES ====="
 
@@ -8487,6 +8503,14 @@ if [ "${#PKGS[@]}" -gt 0 ]; then
     apt-get install -y "${PKGS[@]}"
 fi
 
+RUNNING_IMAGE=$(geo_running_image_id "$(docker compose ps -q remnanode)") &&
+    [ "$(geo_compose_image_id)" = "$RUNNING_IMAGE" ] || {
+    echo "ERROR: Compose image is missing locally or differs from the running Remnanode image. Reconcile the images before installing DAT." >&2
+    exit 1
+}
+
+mkdir -p "$D" "$B"
+
 echo "===== STOP OLD TIMER ====="
 
 systemctl stop roscom-geo-update.timer 2>/dev/null || true
@@ -8501,7 +8525,7 @@ echo "===== INSTALL UPDATER ====="
 
 {
 printf '%s\n' '#!/bin/bash'
-declare -f geo_require_compose
+declare -f geo_require_compose geo_compose_image_id geo_running_image_id
 cat <<'UPDATER'
 # ROSCOM GEO UPDATER v3.0
 
@@ -8700,7 +8724,7 @@ verify_mounts() {
 }
 
 recreate_node() {
-    docker compose up -d --no-deps --pull never --force-recreate remnanode
+    docker compose "$@" up -d --no-deps --pull never --force-recreate remnanode
 }
 
 log "===== ROSCOM GEO $MODE START ====="
@@ -8862,6 +8886,14 @@ if [ "$MODE" = "check" ]; then
     exit 3
 fi
 
+IMAGE_ID=$(geo_running_image_id "$CID") ||
+    die "Cannot determine the running Remnanode image"
+[ "$(docker compose ps -q remnanode)" = "$CID" ] ||
+    die "Remnanode changed during DAT preflight"
+[ "$(geo_compose_image_id)" = "$IMAGE_ID" ] &&
+    [ "$(geo_compose_image_id --project-directory /opt/remnanode -f "$TMP/compose.new.yml")" = "$IMAGE_ID" ] ||
+    die "Compose image is missing locally or differs from the running Remnanode image; DAT update was not applied"
+
 echo "===== CREATE BACKUP ====="
 
 BACKUP=$(mktemp -d "$B/backup.XXXXXXXX")
@@ -8875,6 +8907,23 @@ for f in "${FILES[@]}" VERSION; do
 done
 
 log "BACKUP: $BACKUP"
+
+restore_node() {
+    if [ "$(docker compose ps -a -q remnanode)" = "$CID" ] &&
+        [ "$(geo_running_image_id "$CID")" = "$IMAGE_ID" ] &&
+        { node_ready || { docker start "$CID" >/dev/null && wait_ready; }; }; then
+        return 0
+    fi
+
+    if [ "$(geo_compose_image_id)" = "$IMAGE_ID" ]; then
+        recreate_node || return 1
+    else
+        docker image inspect "$IMAGE_ID" >/dev/null || return 1
+        printf 'services:\n  remnanode:\n    image: "%s"\n' "$IMAGE_ID" > "$TMP/rollback-image.yml" || return 1
+        recreate_node -f "$C" -f "$TMP/rollback-image.yml" || return 1
+    fi
+    wait_ready && [ "$(geo_running_image_id "$(docker compose ps -q remnanode)")" = "$IMAGE_ID" ]
+}
 
 rollback() {
     trap - ERR INT TERM
@@ -8901,8 +8950,7 @@ rollback() {
 
     if [ "$RESTORED" -eq 1 ] &&
        docker compose config -q &&
-       recreate_node &&
-       wait_ready; then
+       restore_node; then
 
         log "ROLLBACK: Previous configuration restored"
     else
@@ -8959,11 +9007,13 @@ for name in ("roscom-geoip.dat", "roscom-geosite.dat"):
 
 log "RECREATE: Remnanode only"
 
+[ "$(geo_compose_image_id)" = "$IMAGE_ID" ] || rollback
 recreate_node || rollback
 
 log "Waiting for stable Xray core"
 
 wait_ready || rollback
+[ "$(geo_running_image_id "$(docker compose ps -q remnanode)")" = "$IMAGE_ID" ] || rollback
 
 verify_mounts || rollback
 
