@@ -8597,13 +8597,21 @@ fetch() {
     local tag="$2"
     local repo="roscomvpn-$kind"
     local output="$TMP/roscom-$kind.dat"
-    local url
+    local url github_release cdn tagged_raw
+    local -a sources
 
-    for url in \
-        "https://github.com/hydraponique/$repo/releases/download/$tag/$kind.dat" \
-        "https://cdn.jsdelivr.net/gh/hydraponique/$repo@$tag/release/$kind.dat" \
-        "https://raw.githubusercontent.com/hydraponique/$repo/$tag/release/$kind.dat"
-    do
+    github_release="https://github.com/hydraponique/$repo/releases/download/$tag/$kind.dat"
+    cdn="https://cdn.jsdelivr.net/gh/hydraponique/$repo@$tag/release/$kind.dat"
+    tagged_raw="https://raw.githubusercontent.com/hydraponique/$repo/$tag/release/$kind.dat"
+
+    if [ "$kind" = geosite ]; then
+        # GeoSite tags can contain the file without a GitHub Release asset.
+        sources=("$cdn" "$tagged_raw" "$github_release")
+    else
+        sources=("$github_release" "$cdn" "$tagged_raw")
+    fi
+
+    for url in "${sources[@]}"; do
         log "DOWNLOAD: $url"
 
         rm -f "$output"
