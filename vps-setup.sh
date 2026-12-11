@@ -13377,16 +13377,15 @@ setup_one_button() {
     echo '  4. Базовый тюнинг сети: BBR, fq, буферы и conntrack'
     echo '  5. Настроить автообновления ОС'
     echo '  6. Установить fail2ban для SSH'
-    echo '  7. Установить CrowdSec в режиме наблюдения для VPN'
-    echo '  8. AS-списки: блокировка входящих источников'
-    echo '  9. Spamhaus + FireHOL: блокировка входящих источников'
-    echo ' 10. TCP OUTPUT DROP: C2 IP:порт (IPv4)'
-    echo ' 11. UDP OUTPUT DROP: сети Spamhaus (IPv4/IPv6)'
+    echo '  7. AS-списки: блокировка входящих источников'
+    echo '  8. Spamhaus + FireHOL: блокировка входящих источников'
+    echo '  9. TCP OUTPUT DROP: C2 IP:порт (IPv4)'
+    echo ' 10. UDP OUTPUT DROP: сети Spamhaus (IPv4/IPv6)'
     echo
     echo 'TCP/UDP DROP включается и сохраняется постоянно в рамках этой установки.'
     echo 'UDP-исключения (панель / entry) будут запрошены; NONE — явно без исключений.'
     echo 'Не входят: DNS, XanMod, Anti-DDoS и автоматические баны подписок.'
-    echo 'Docker и Remnanode устанавливаются отдельно.'
+    echo 'CrowdSec, Docker и Remnanode устанавливаются отдельно.'
     echo
     rn_warn 'Для начальной настройки VPS. Это не безопасное обновление работающей ноды.'
     rn_warn 'Изменятся SSH, firewall и sysctl; APT может перезапустить службы.'
@@ -13416,7 +13415,6 @@ setup_one_button() {
         onebtn_step 'Базовый тюнинг сети (текущее ядро)' do_base_network_tuning
         onebtn_step 'Автообновления ОС' do_autoupgrade
         onebtn_step 'fail2ban: защита SSH' do_fail2ban
-        onebtn_step 'CrowdSec: наблюдение для VPN' crowdsec_install
         onebtn_step 'AS-списки: INPUT DROP' asb_install_iptables
         onebtn_step 'Spamhaus + FireHOL: INPUT DROP' tib_install
         onebtn_step 'TCP C2: OUTPUT DROP' universal_tcp_drop
