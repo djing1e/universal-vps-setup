@@ -1084,17 +1084,25 @@ setup_crowdsec() {
     echo "║   CrowdSec Manager                   ║"
     echo "╚══════════════════════════════════════╝"
     echo ""
-    echo "  1) Установить"
+    echo "  1) CrowdSec для VPN — наблюдение, отключить Firewall Bouncer"
     echo "  2) Удалить"
     echo "  3) Статус"
+    echo "  4) CrowdSec + Firewall Bouncer — блокировка IP на всех входящих портах"
     echo "  0) Назад"
     echo ""
-    read -e -p "Выберите [0-3]: " CS_CHOICE
+    read -e -p "Выберите [0-4]: " CS_CHOICE
 
+    local confirmation
     case $CS_CHOICE in
         1) crowdsec_install ;;
         2) crowdsec_uninstall ;;
         3) crowdsec_status ;;
+        4)
+            echo "Бан источника может закрыть ему и SSH, и VPN."
+            read -e -r -p "Введите BLOCK-INPUT для включения: " confirmation || return 0
+            [[ "$confirmation" == BLOCK-INPUT ]] || return 0
+            crowdsec_install firewall
+            ;;
         0) return ;;
         *) echo "Неверный выбор." ;;
     esac
@@ -1340,7 +1348,7 @@ crowdsec_install() {
     detail_log=$(mktemp /var/log/vps-setup-crowdsec.XXXXXXXX.log) || return 1
     chmod 600 "$detail_log" || return 1
     echo "Подробный журнал CrowdSec: $detail_log"
-    crowdsec_install_impl 2>&1 | tee "$detail_log"
+    crowdsec_install_impl "${1:-observe}" 2>&1 | tee "$detail_log"
     results=("${PIPESTATUS[@]}")
     rc=${results[0]}
     if [[ "${results[1]}" != 0 ]]; then
@@ -1355,7 +1363,41 @@ crowdsec_install() {
     return "$rc"
 }
 
+crowdsec_vpn_observe() {
+    local unit=crowdsec-firewall-bouncer.service load cmd rules
+    load=$(systemctl show -p LoadState --value "$unit") || return 1
+    if [[ "$load" != not-found && "$load" != masked ]]; then
+        systemctl disable --now "$unit" || return 1
+    fi
+    if systemctl is-active --quiet "$unit"; then
+        echo "ОШИБКА: Firewall Bouncer всё ещё активен." >&2
+        return 1
+    fi
+
+    # Пакеты используют разные backend. Проверяем остатки, не стирая правила
+    # стороннего firewall и не считая наличие неиспользуемого набора блокировкой.
+    for cmd in iptables-save ip6tables-save nft; do
+        command -v "$cmd" >/dev/null 2>&1 || continue
+        if [[ "$cmd" == nft ]]; then
+            rules=$(nft list ruleset) || return 1
+        else
+            rules=$("$cmd" -t filter) || return 1
+        fi
+        if grep -Eiq '^-A .* (-j CROWDSEC_CHAIN[^ ]*|--match-set crowdsec[^ ]* .* -j (DROP|REJECT))([[:space:]]|$)|@crowdsec[^ ]*.*[[:space:]](drop|reject)([[:space:]]|$)' <<< "$rules"; then
+            echo "ОШИБКА: $cmd показывает действующие или оставшиеся правила CrowdSec. Проверьте конфигурацию firewall." >&2
+            return 1
+        fi
+    done
+    echo "✓ CrowdSec в режиме наблюдения: Firewall Bouncer выключен. Проверка SSH: fail2ban-client status sshd."
+}
+
 crowdsec_install_impl() {
+    local cs_mode="${1:-observe}"
+    case "$cs_mode" in
+        observe) crowdsec_vpn_observe || return 1 ;;
+        firewall) ;;
+        *) echo "ОШИБКА: неизвестный режим CrowdSec: $cs_mode" >&2; return 1 ;;
+    esac
     echo ""
     echo "=== [1/7] Установка CrowdSec ==="
 
@@ -1375,12 +1417,14 @@ crowdsec_install_impl() {
     local cs_bouncer_pkg="crowdsec-firewall-bouncer-iptables"
     local cs_package_source="crowdsec-upstream"
     if apt-cache policy crowdsec | grep -Eq 'Candidate: [^ (]+$' &&
-       apt-cache policy crowdsec-firewall-bouncer | grep -Eq 'Candidate: [^ (]+$'; then
+       { [[ "$cs_mode" == observe ]] ||
+         apt-cache policy crowdsec-firewall-bouncer | grep -Eq 'Candidate: [^ (]+$'; }; then
         cs_bouncer_pkg="crowdsec-firewall-bouncer"
         cs_package_source="debian"
-        echo "✓ CrowdSec + Firewall Bouncer доступны из системных зеркал APT."
-    elif ! apt-cache policy "$cs_bouncer_pkg" |
-        grep -Eq 'Candidate: [^ (]+$'; then
+        echo "✓ Пакеты выбранного режима CrowdSec доступны через APT."
+    elif ! apt-cache policy crowdsec | grep -Eq 'Candidate: [^ (]+$' ||
+         { [[ "$cs_mode" == firewall ]] &&
+           ! apt-cache policy "$cs_bouncer_pkg" | grep -Eq 'Candidate: [^ (]+$'; }; then
 
         echo "Подключение официального APT-репозитория CrowdSec..."
 
@@ -1435,7 +1479,9 @@ crowdsec_install_impl() {
     # Удалённый установочный скрипт не используется.
     # Существующий firewall не изменяем.
     local cs_package
-    for cs_package in crowdsec "$cs_bouncer_pkg"; do
+    local -a cs_packages=(crowdsec)
+    [[ "$cs_mode" == firewall ]] && cs_packages+=("$cs_bouncer_pkg")
+    for cs_package in "${cs_packages[@]}"; do
         if ! apt-cache policy "$cs_package" |
             grep -Eq 'Candidate: [^ (]+$'; then
             echo "ОШИБКА: пакет $cs_package недоступен через APT."
@@ -1479,12 +1525,14 @@ crowdsec_install_impl() {
         crowdsec_ensure_collection "$collection" required || return 1
     done
 
-    for collection in \
-        crowdsecurity/iptables \
-        crowdsecurity/base-http-scenarios \
-        crowdsecurity/whitelist-good-actors; do
-        crowdsec_ensure_collection "$collection" optional
-    done
+    if [[ "$cs_mode" == firewall ]]; then
+        for collection in \
+            crowdsecurity/iptables \
+            crowdsecurity/base-http-scenarios \
+            crowdsecurity/whitelist-good-actors; do
+            crowdsec_ensure_collection "$collection" optional
+        done
+    fi
 
     echo "=== [3/7] Docker acquisition (проверка) ==="
     # Не подключаем произвольные контейнеры как syslog.
@@ -1685,6 +1733,13 @@ EOF
         return 1
     fi
 
+    if [[ "$cs_mode" == observe ]]; then
+        crowdsec_vpn_observe || return 1
+        echo "LAPI порт: $LAPI_PORT"
+        echo "Алерты: cscli alerts list"
+        return 0
+    fi
+
     echo "=== [6/7] Установка Firewall Bouncer ==="
 
     # LAPI уже настроен, CrowdSec запущен.
@@ -1843,6 +1898,8 @@ crowdsec_status() {
     echo ""
     echo "=== Статус CrowdSec ==="
     systemctl status crowdsec --no-pager | head -4
+    printf "Firewall Bouncer: "
+    systemctl is-active crowdsec-firewall-bouncer.service || true
     echo ""
     systemctl status crowdsec-firewall-bouncer --no-pager | head -4
     echo ""
@@ -13320,7 +13377,7 @@ setup_one_button() {
     echo '  4. Базовый тюнинг сети: BBR, fq, буферы и conntrack'
     echo '  5. Настроить автообновления ОС'
     echo '  6. Установить fail2ban для SSH'
-    echo '  7. Установить CrowdSec и Firewall Bouncer'
+    echo '  7. Установить CrowdSec в режиме наблюдения для VPN'
     echo '  8. AS-списки: блокировка входящих источников'
     echo '  9. Spamhaus + FireHOL: блокировка входящих источников'
     echo ' 10. TCP OUTPUT DROP: C2 IP:порт (IPv4)'
@@ -13359,7 +13416,7 @@ setup_one_button() {
         onebtn_step 'Базовый тюнинг сети (текущее ядро)' do_base_network_tuning
         onebtn_step 'Автообновления ОС' do_autoupgrade
         onebtn_step 'fail2ban: защита SSH' do_fail2ban
-        onebtn_step 'CrowdSec + Firewall Bouncer' crowdsec_install
+        onebtn_step 'CrowdSec: наблюдение для VPN' crowdsec_install
         onebtn_step 'AS-списки: INPUT DROP' asb_install_iptables
         onebtn_step 'Spamhaus + FireHOL: INPUT DROP' tib_install
         onebtn_step 'TCP C2: OUTPUT DROP' universal_tcp_drop
@@ -13628,7 +13685,7 @@ cs_test_run() {
         echo "CANCELLED"; return 0
     fi
     echo "===== INSTALL START $(date -Is) ====="
-    crowdsec_install || rc=$?
+    crowdsec_install firewall || rc=$?
     echo "===== INSTALL END rc=$rc $(date -Is) ====="
     cs_test_snapshot "$dir" after
     systemctl status crowdsec crowdsec-firewall-bouncer --no-pager -l > "$dir/services.txt" 2>&1 || true
