@@ -13244,7 +13244,10 @@ try:
     if target.exists() or target.is_symlink():
         regular(target)
         old=target.read_bytes()
-        if old!=source and hashlib.sha256(old).hexdigest()!='1c1aa5912fa87a867da6a606c0584b31a250c6362fb1c27105e49291e0076939':
+        if old != source and hashlib.sha256(old).hexdigest() not in {
+            '1c1aa5912fa87a867da6a606c0584b31a250c6362fb1c27105e49291e0076939',
+            '42e5b397f36fd1af137e601f2446a463c717539998db57e7f7c7039fccb3fbd2',
+        }:
             raise ValueError('неизвестная версия TCP C2; автоматическая замена отменена')
     units=re.findall(r"cat >(/etc/systemd/system/xtls-c2-feed-[^ ]+) <<'UNIT'\n(.*?)\nUNIT",source.decode(),re.S)
     if len(units)!=3: raise ValueError('не удалось проверить C2 unit templates')
@@ -13252,7 +13255,13 @@ try:
         path=Path(name)
         if path.exists() or path.is_symlink():
             regular(path)
-            if path.read_bytes()!=(body+'\n').encode(): raise ValueError(f'локальные изменения unit: {path}')
+            installed = path.read_bytes()
+            previous_restore = (
+                path.name == 'xtls-c2-feed-restore.service'
+                and hashlib.sha256(installed).hexdigest() == '4562d29e83c9c2a6b14c812d86dfb559b5ca9e149338125d6db224b03533e849'
+            )
+            if installed != (body+'\n').encode() and not previous_restore:
+                raise ValueError(f'локальные изменения unit: {path}')
         override=Path(str(path)+'.d')
         if override.is_symlink() or (override.exists() and any(override.iterdir())):
             raise ValueError(f'локальные переопределения: {override}')
@@ -13881,13 +13890,18 @@ install_module() {
  cat >/etc/systemd/system/xtls-c2-feed-restore.service <<'UNIT'
 [Unit]
 Description=Restore xtlsproVPN C2 cache at boot
-After=local-fs.target
-Before=network-pre.target
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target shutdown.target
 Wants=network-pre.target
+Conflicts=shutdown.target
+
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/xtls-c2-feed restore
 RemainAfterExit=yes
+TimeoutStartSec=60s
+
 [Install]
 WantedBy=multi-user.target
 UNIT
@@ -14526,7 +14540,13 @@ try:
         path=Path(name)
         if path.exists() or path.is_symlink():
             regular(path)
-            if path.read_bytes()!=(body+'\n').encode(): raise ValueError(f'локальные изменения unit: {path}')
+            installed = path.read_bytes()
+            previous_restore = (
+                path.name == 'xtls-c2-feed-restore.service'
+                and hashlib.sha256(installed).hexdigest() == '4562d29e83c9c2a6b14c812d86dfb559b5ca9e149338125d6db224b03533e849'
+            )
+            if installed != (body+'\n').encode() and not previous_restore:
+                raise ValueError(f'локальные изменения unit: {path}')
         override=Path(str(path)+'.d')
         if override.is_symlink() or (override.exists() and any(override.iterdir())):
             raise ValueError(f'локальные переопределения: {override}')

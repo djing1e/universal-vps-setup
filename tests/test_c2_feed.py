@@ -286,6 +286,23 @@ class C2Tests(unittest.TestCase):
         restore = (units / 'xtls-c2-feed-restore.service').read_text()
         executable, action = re.search(r'^ExecStart=(.*)$', restore, re.M).group(1).split()
         self.assertEqual(action, 'restore')
+        self.assertEqual(restore, f"""[Unit]
+Description=Restore xtlsproVPN C2 cache at boot
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart={executable} restore
+RemainAfterExit=yes
+TimeoutStartSec=60s
+
+[Install]
+WantedBy=multi-user.target
+""")
         timer = (units / 'xtls-c2-feed-update.timer').read_text()
         self.assertIn('OnUnitActiveSec=6h', timer)
         self.assertIn('Persistent=true', timer)

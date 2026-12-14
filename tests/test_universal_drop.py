@@ -60,6 +60,22 @@ class UniversalC2Tests(unittest.TestCase):
         self.assertEqual(backup[0].read_bytes(),old)
         self.assertEqual([r[1] for r in self.f.state()['rules']],['xtls-c2-block'])
 
+    def test_previous_restore_unit_is_upgraded_and_local_changes_are_rejected(self):
+        old_module = (ROOT / 'tests/fixtures/xtls-c2-feed-pre-normalize.sh').read_text()
+        marker = "cat >/etc/systemd/system/xtls-c2-feed-restore.service <<'UNIT'\n"
+        previous = old_module.split(marker, 1)[1].split('UNIT\n', 1)[0]
+        unit = self.f.root / 'etc/systemd/system/xtls-c2-feed-restore.service'
+        unit.write_text(previous.replace('After=local-fs.target', 'After=local-fs.target network-online.target'))
+        result = self.run_install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('локальные изменения unit', result.stderr)
+
+        unit.write_text(previous)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('DefaultDependencies=no', unit.read_text())
+        self.assertIn('TimeoutStartSec=60s', unit.read_text())
+
     def test_human_comment_quoting_does_not_turn_successful_drop_into_failure(self):
         (self.f.root / 'unquoted').touch()
         result = self.run_install()

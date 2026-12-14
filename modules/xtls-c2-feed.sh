@@ -171,13 +171,18 @@ install_module() {
  cat >/etc/systemd/system/xtls-c2-feed-restore.service <<'UNIT'
 [Unit]
 Description=Restore xtlsproVPN C2 cache at boot
-After=local-fs.target
-Before=network-pre.target
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target shutdown.target
 Wants=network-pre.target
+Conflicts=shutdown.target
+
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/xtls-c2-feed restore
 RemainAfterExit=yes
+TimeoutStartSec=60s
+
 [Install]
 WantedBy=multi-user.target
 UNIT
