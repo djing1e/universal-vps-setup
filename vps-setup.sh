@@ -605,6 +605,51 @@ _ru_default_mirror_reachable() {
     curl -fsS --connect-timeout 6 --max-time 10 -o /dev/null "http://${host}/" 2>/dev/null
 }
 
+prepare_ubuntu_arm64_mirror() {
+    local codename="$1" uri file suite suffix probe_failed
+    local ubuntu_ports='https://ports.ubuntu.com/ubuntu-ports'
+    local default_host='ports\.ubuntu\.com/ubuntu-ports'
+    local archive_hosts='(([[:alnum:]-]+\.)?archive\.ubuntu\.com|security\.ubuntu\.com|mirror\.yandex\.ru)/ubuntu'
+    local active='^[[:space:]]*(URIs:|deb(-src)?[[:space:]])'
+    local -a sources=()
+    for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+        [[ -f "$file" ]] || continue
+        if grep -Eq "$active.*https?://($archive_hosts|$default_host)/?([[:space:]]|$)" "$file"; then
+            sources+=("$file")
+        fi
+    done
+    (("${#sources[@]}" > 0)) || return 0
+    [[ "$codename" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
+
+    for uri in "$ubuntu_ports" "https://${RU_MIRROR}/ubuntu-ports"; do
+        probe_failed=0
+        for suffix in '' -updates -security -backports; do
+            suite="${codename}$suffix"
+            if ! curl -4 -fsSLI --connect-timeout 4 --max-time 8 -o /dev/null \
+                "$uri/dists/$suite/main/binary-arm64/Packages.xz"; then
+                probe_failed=1
+                break
+            fi
+        done
+        [[ "$probe_failed" == 0 ]] && break
+    done
+    if [[ "$probe_failed" != 0 ]]; then
+        rn_warn "Индексы Ubuntu $codename arm64 недоступны на Ubuntu Ports и $RU_MIRROR."
+        return 1
+    fi
+
+    # Keep the original suite, components, keyring and options in each source.
+    local replace_hosts="$archive_hosts"
+    [[ "$uri" == "$ubuntu_ports" ]] || replace_hosts="$archive_hosts|$default_host"
+    local pattern="https?://($replace_hosts)/?([[:space:]]|$)"
+    for file in "${sources[@]}"; do
+        grep -Eq "$active.*$pattern" "$file" || continue
+        [[ ! -L "$file" ]] || { rn_warn "Проверьте ссылку APT вручную: $file"; return 1; }
+        sed -E -i.ubuntu-arm64-before "\@$active@s@$pattern@${uri}/\\4@g" "$file" || return 1
+        rn_info "Ubuntu arm64: $file → $uri (копия: $file.ubuntu-arm64-before)"
+    done
+}
+
 prepare_ru_node() {
     # определяем дистрибутив и кодовое имя
     local id codename
@@ -613,6 +658,11 @@ prepare_ru_node() {
         codename="$(. /etc/os-release; echo "${VERSION_CODENAME:-}")"
     fi
     [ -z "$codename" ] && command -v lsb_release >/dev/null 2>&1 && codename="$(lsb_release -sc 2>/dev/null)"
+
+    if [[ "$id" == ubuntu && "$(dpkg --print-architecture)" == arm64 ]]; then
+        prepare_ubuntu_arm64_mirror "$codename"
+        return $?
+    fi
 
     # какой upstream проверять на доступность
     local check_host="deb.debian.org"
@@ -716,7 +766,7 @@ EOF
 do_update_packages() {
     echo ""
     log_section "Обновление пакетов"
-    prepare_ru_node        # авто-подмена зеркал, если дефолт недоступен (РФ)
+    prepare_ru_node || return 1  # авто-подмена зеркал, если дефолт недоступен (РФ)
     apt update && apt -o DPkg::Lock::Timeout=600 upgrade -y || return 1
     apt-get -o DPkg::Lock::Timeout=600 install -y curl ca-certificates wget htop net-tools unattended-upgrades python3 nftables openssh-client || return 1
     log "Пакеты обновлены."
