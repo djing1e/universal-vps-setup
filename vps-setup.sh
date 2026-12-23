@@ -6278,11 +6278,19 @@ install_haproxy() {
     systemctl daemon-reload
 }
 
+has_aes() { grep -qwm1 aes /proc/cpuinfo 2>/dev/null; }
+
+TLS_CHACHA="TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"
+
 haproxy_head() {   # общие global/defaults
+    echo "global"
+    echo "    log /dev/log local0"
+    echo "    maxconn 100000"
+    if ! has_aes; then
+        # Исходящие TLS-туннели предлагают ChaCha20 первым; EXIT уважает выбор клиента.
+        echo "    ssl-default-server-ciphersuites $TLS_CHACHA"
+    fi
     cat << 'EOF'
-global
-    log /dev/log local0
-    maxconn 100000
 
 defaults
     mode tcp
@@ -6391,11 +6399,27 @@ setup_entry() {
     entry_footer "${BIND_IP:-$(pub_ip)}"
 }
 
+sni_dns_note() {
+    local domain address local_ips resolved
+    local_ips=$(ip -o addr show scope global | awk '{sub(/\/.*/, "", $4); print $4}')
+    for domain in $1; do
+        resolved=$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u)
+        for address in $resolved; do
+            grep -Fxq -- "$address" <<< "$local_ips" && continue
+            warn "$domain уже указывает на другой адрес: $address"
+            echo "    DNS НЕ меняй — иначе трафик этого домена может переехать на эту ENTRY."
+            break
+        done
+    done
+}
+
 entry_footer() {   # <клиентский IP>
     echo ""; hr
     echo "  ENTRY готова."
-    echo "   • DNS selfsteal-домена(ов) → $1"
+    echo "   • DNS нового selfsteal-домена можно направить на $1."
     echo "   • Хост в панели: address = $1, порт 443, SNI = домен selfsteal"
+    echo "     Новый активный хост существующего inbound сразу получат пользователи сквада."
+    echo "     Для теста создай хост выключенным или используй отдельный сквад."
     echo "   • tbsync (роль BS) и шейпер — на ЭТОЙ машине: только тут видны IP клиентов."
     echo "     Whitelist tbsync оставь пустым (скрипт предлагает твой SSH-IP — сотри)"
     echo "   • Проверка снаружи: curl -sv https://ДОМЕН -o /dev/null 2>&1 | grep -E 'subject|HTTP/'"
@@ -7076,8 +7100,9 @@ add_gost_exit() {
     done
     [ -z "${idx:-}" ] && idx=$(loc_free_idx)
     echo "  Selfsteal-домен(ы) этой EXIT — по ним haproxy выбирает, куда слать."
-    echo "  DNS этих доменов → клиентский IP ENTRY. Несколько — через пробел."
+    echo "  Несколько доменов вводятся через пробел."
     while true; do read -rep "  SNI: " sni; [ -n "$sni" ] && break; done
+    sni_dns_note "$sni"
     echo "  Туннель до этой EXIT:"
     echo "  1) haproxy TLS (mTLS) — рекомендуется: в 2 раза меньше CPU, без утечек памяти"
     echo "  2) gost прямой   — ENTRY → EXIT, mux поверх mTLS"
@@ -7291,16 +7316,63 @@ setup_tls_exit() {
     echo "  xray должен слушать 443 на 0.0.0.0 или 127.0.0.1 — haproxy отдаёт туда."
     echo ""
     echo "  Адреса ЭТОЙ машины:"; show_ips; echo ""
-    local tin eips port a
+    local tin eips port a bind ip rule_port old_b old_rules current_rules listeners missing=0
+    local -a binds ports
+    local -A entry_rules=() entry_ips=()
     echo "  На каком адресе принимать туннель (входной IP EXIT)."
     ask_own_ip "Вход EXIT" tin
     echo "  Исходящие IP всех ENTRY (на двух-IP ENTRY — её «EU»-адрес), через пробел."
     ask_ip_list "IP ENTRY" eips
     read -rep "  Порт TLS-входа [Enter = $TLS_PORT]: " port; port="${port:-$TLS_PORT}"
-    [[ "$port" =~ ^[0-9]+$ ]] || die "Порт — число"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die "Порт вне диапазона 1–65535"
+    port=$((10#$port))
     ask_panel
     ask_ssh
-    confirm "TLS-вход ${tin}:${port} (mTLS) для: $eips\nSNI xray → 127.0.0.1:443, SNI acme → 127.0.0.1:80\nпанель $PANEL_IP, SSH $SSH_PORT (${SSH_ALLOW:-Anywhere})"
+    binds=("$tin:$port")
+    if grep -qs '^# haproxy-pair-setup: tls-exit$' /etc/haproxy/haproxy.cfg; then
+        old_b=$(awk '
+            $1 == "frontend" && $2 == "tls_in" { inside=1; next }
+            /^[^[:space:]#]/ { inside=0 }
+            inside && $1 == "bind" { print $2 }
+        ' /etc/haproxy/haproxy.cfg)
+        if [[ -n "$old_b" ]]; then
+            current_rules=$(ufw show added) || die "Не удалось прочитать правила UFW"
+            old_rules=$(awk '
+                $1 == "ufw" && $2 == "allow" {
+                    ip = port = comment = ""
+                    for (i = 3; i < NF; i++) {
+                        if ($i == "from") ip = $(i+1)
+                        if ($i == "port") port = $(i+1)
+                        if ($i == "comment") comment = $(i+1)
+                    }
+                    gsub(/["\047]/, "", comment)
+                    if (comment == "tls-entry" && ip != "" && port ~ /^[0-9]+$/)
+                        print ip, port
+                }
+            ' <<< "$current_rules")
+            printf '  Прежние TLS-входы: %s\n' "${old_b//$'\n'/ }"
+            if [[ -n "$old_rules" ]]; then
+                printf '  Разрешённые ENTRY (IP и порт):\n%s\n' "$old_rules"
+            fi
+            read -rep "  Сохранить их и добавить новый? [Y/n]: " a || return 1
+            if [[ "${a,,}" != n* ]]; then
+                mapfile -t binds < <(printf '%s\n' "$old_b" "${binds[@]}" | awk 'NF && !seen[$0]++')
+                while read -r ip rule_port; do
+                    [[ -n "$ip" ]] || continue
+                    entry_rules["$ip $rule_port"]=1
+                    entry_ips["${ip%/32}"]=1
+                done <<< "$old_rules"
+            else
+                warn "Прежние TLS-входы будут сняты. ENTRY, которые используют их, потеряют соединение."
+            fi
+        fi
+    fi
+    for ip in $eips; do
+        entry_rules["$ip $port"]=1
+        entry_ips["$ip"]=1
+    done
+    mapfile -t ports < <(printf '%s\n' "${binds[@]}" | awk -F: '!seen[$NF]++ {print $NF}')
+    confirm "TLS-вход(ы) ${binds[*]} (mTLS) для: ${!entry_ips[*]}\nSNI xray → 127.0.0.1:443, SNI acme → 127.0.0.1:80\nпанель $PANEL_IP, SSH $SSH_PORT (${SSH_ALLOW:-Anywhere})"
 
     if ss -tlnp | grep -E "[:.]${port} " | grep -vq haproxy; then die "Порт $port занят другим процессом"; fi
     if [ -f /etc/haproxy/haproxy.cfg ] && grep -q '^frontend' /etc/haproxy/haproxy.cfg \
@@ -7329,7 +7401,9 @@ setup_tls_exit() {
         echo "# haproxy-pair-setup: tls-exit"
         haproxy_head
         echo "frontend tls_in"
-        echo "    bind ${tin}:${port} ssl crt ${TLS_DIR}/exit.pem ca-file ${TLS_DIR}/ca.crt verify required"
+        for bind in "${binds[@]}"; do
+            echo "    bind ${bind} ssl crt ${TLS_DIR}/exit.pem ca-file ${TLS_DIR}/ca.crt verify required prefer-client-ciphers ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"
+        done
         echo "    use_backend acme if { ssl_fc_sni -i acme }"
         echo "    default_backend xray"
         echo ""
@@ -7342,28 +7416,44 @@ setup_tls_exit() {
     } > "$cfg"
     haproxy -c -f "$cfg" >/dev/null 2>&1 || { haproxy -c -f "$cfg"; die "Ошибка в конфиге haproxy"; }
     [ -f /etc/haproxy/haproxy.cfg ] && cp /etc/haproxy/haproxy.cfg "/etc/haproxy/haproxy.cfg.bak.$(date +%s)"
-    install -m 644 "$cfg" /etc/haproxy/haproxy.cfg; rm -f "$cfg"
-    systemctl enable haproxy >/dev/null 2>&1
-    if systemctl is-active --quiet haproxy; then systemctl reload haproxy; else systemctl restart haproxy; fi
+    install -m 644 "$cfg" /etc/haproxy/haproxy.cfg || die "Не удалось записать конфиг HAProxy"
+    rm -f "$cfg"
+    systemctl enable haproxy >/dev/null 2>&1 || die "Не удалось включить HAProxy"
+    if systemctl is-active --quiet haproxy; then
+        systemctl reload haproxy || die "Не удалось перечитать конфиг HAProxy"
+    else
+        systemctl restart haproxy || die "Не удалось запустить HAProxy"
+    fi
 
     apply_sysctl
-    local ip
-    for ip in $eips; do fix_vpsguard "$ip"; done
+    for ip in "${!entry_ips[@]}"; do fix_vpsguard "$ip"; done
     info "Настраиваю ufw..."
     ufw_base
-    for ip in $eips; do
-        ufw allow from "$ip" to any port "$port" proto tcp comment 'tls-entry' >/dev/null
+    local rule
+    for rule in "${!entry_rules[@]}"; do
+        read -r ip rule_port <<< "$rule"
+        ufw allow from "$ip" to any port "$rule_port" proto tcp comment 'tls-entry' >/dev/null ||
+            die "Не удалось разрешить $ip в UFW для порта $rule_port"
     done
     ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'panel' >/dev/null
-    ufw_close_public 443 80 2222 "$port"
+    ufw_close_public 443 80 2222 "${ports[@]}"
     ufw_finish
     pin_ip "$PANEL_IP" panel
-    for ip in $eips; do pin_ip "$ip" tls-entry; done
+    for ip in "${!entry_ips[@]}"; do pin_ip "$ip" tls-entry; done
 
     echo ""
     info "Состояние:"
     sleep 1
-    check_listen "$port" "haproxy TLS"
+    listeners=$(ss -Htlnp) || die "Не удалось проверить сокеты HAProxy"
+    for bind in "${binds[@]}"; do
+        if awk -v address="$bind" '$4 == address && /"haproxy"/ { found=1 } END { exit !found }' <<< "$listeners"; then
+            ok "$bind слушается (HAProxy TLS)"
+        else
+            warn "HAProxy не слушает $bind"
+            missing=1
+        fi
+    done
+    (( missing == 0 )) || return 1
     [ "$(tcp_probe 127.0.0.1 443)" = open ] && ok "127.0.0.1:443 — xray доступен" \
         || warn "127.0.0.1:443 закрыт — у inbound задан listen на внешний IP? Убери его"
     [ "$(tcp_probe 127.0.0.1 80)" = open ] && ok "127.0.0.1:80 — ACME доступен" \
