@@ -6234,12 +6234,32 @@ install_gost() {
 
 drop_old_cron() {   # старый cron-перезапуск заменён systemd-таймером
     if [ -f /etc/cron.d/gost-restart ]; then
-        mv /etc/cron.d/gost-restart "/root/gost-restart.cron.bak.$(date +%s)"
-        info "Старый /etc/cron.d/gost-restart убран (копия в /root) — теперь systemd-таймер"
+        local cron_status=0
+        grep -qvE '^[[:space:]]*(#|$)|^[[:space:]]*[[:alpha:]_][[:alnum:]_]*[[:space:]]*=' \
+            /etc/cron.d/gost-restart || cron_status=$?
+        case "$cron_status" in
+            1)
+                mkdir -p "$GOST_DIR" && touch "$GOST_DIR/no-restart" || die "Не удалось сохранить отключение перезапуска gost"
+                info "Перезапуск gost в cron был отключён — сохраняю этот выбор" ;;
+            2) die "Не удалось прочитать /etc/cron.d/gost-restart" ;;
+        esac
+        mv /etc/cron.d/gost-restart "/root/gost-restart.cron.bak.$(date +%s)" || die "Не удалось сохранить старый cron gost"
+        info "Старый /etc/cron.d/gost-restart убран (копия в /root)"
     fi
 }
 
 install_restart_timer() {   # <имя> <минута> <glob юнитов>
+    if [ -f "$GOST_DIR/no-restart" ]; then
+        warn "Перезапуск gost отключён ($GOST_DIR/no-restart) — таймер $1 не ставлю"
+        return 0
+    fi
+    local timer_state
+    timer_state=$(systemctl is-enabled "$1.timer" 2>/dev/null)
+    case "$timer_state" in
+        disabled|masked|masked-runtime)
+            warn "Таймер $1 выключен или замаскирован — сохраняю его состояние"
+            return 0 ;;
+    esac
     cat > "/etc/systemd/system/$1.service" << EOF
 [Unit]
 Description=Restart gost units ($3) against memory/socket leak
@@ -6859,12 +6879,26 @@ loc_list() {   # имена EXIT в порядке добавления (пер�
 }
 
 loc_free_idx() {   # первый свободный номер 0..8
-    local i used
-    used=$(cat "$ENTRY_DIR"/*.env 2>/dev/null | sed -n 's/^IDX=//p')
+    local i used legacy ports
+    legacy=$(entry_legacy_parts) || die "Не удалось прочитать действующий конфиг HAProxy"
+    ports=$(entry_legacy_lines BLOCK <<< "$legacy" | awk '
+        $1 == "bind"   && $2 ~ /:[0-9]+$/ { sub(/^.*:/, "", $2); print $2 }
+        $1 == "server" && $3 ~ /^(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$/ {
+            sub(/^.*:/, "", $3); print $3
+        }
+    ')
+    used=$(sed -n 's/^IDX=//p' "$ENTRY_DIR"/*.env 2>/dev/null)
     for i in 0 1 2 3 4 5 6 7 8; do
-        echo "$used" | grep -qx "$i" || { echo "$i"; return; }
+        grep -qx "$i" <<< "$used" && continue
+        awk -v i="$i" '
+            $1 == 10080+i || $1 == 21441+i || $1 == 21081+i ||
+            ($1 >= 10441+i*100 && $1 <= 10504+i*100) { found = 1 }
+            END { exit !found }
+        ' <<< "$ports" && continue
+        echo "$i"
+        return
     done
-    die "Больше 9 EXIT на одной ENTRY не поддерживается"
+    die "Все 9 слотов EXIT на ENTRY заняты или зарезервированы старым конфигом"
 }
 
 loc_mode() { local m; m=$(sed -n 's/^MODE=//p' "$ENTRY_DIR/$1.env" 2>/dev/null); echo "${m:-fwd}"; }
@@ -7003,18 +7037,69 @@ EOF
     systemctl start "gost-${loc}.target"
 }
 
+entry_legacy_parts() {   # EXIT из действующего конфига, для которых нет .env
+    local config=/etc/haproxy/haproxy.cfg
+    [ -f "$config" ] || return 0
+    awk -v managed="$(loc_list) ${GEN_DROP:-}" '
+        BEGIN {
+            n = split(managed, locations, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) skip[locations[i]] = 1
+        }
+        FNR == NR {
+            if ($1 == "backend" && $2 ~ /^(exit|acme)_/) {
+                loc = substr($2, 6)
+                if (!(loc in skip)) {
+                    backend[$2] = 1
+                    listener["tls_" loc] = 1
+                    listener["tls_" loc "_acme"] = 1
+                }
+            }
+            next
+        }
+        $1 ~ /^(global|defaults|frontend|backend|listen|peers|resolvers|mailers|userlist|cache|program|ring|log-forward|http-errors|fcgi-app|crt-store)$/ {
+            frontend = ($1 == "frontend")
+            port = ""
+            keep = ($1 == "backend" && $2 in backend) || ($1 == "listen" && $2 in listener)
+            if (keep && $1 == "backend" && $2 ~ /^exit_/) print "EXIT\t" $2
+        }
+        keep { print "BLOCK\t" $0; next }
+        frontend && $1 == "bind" {
+            n = split($2, addresses, ",")
+            for (i = 1; i <= n; i++) {
+                if (addresses[i] ~ /:443$/) port = 443
+                if (addresses[i] ~ /:80$/) port = 80
+            }
+        }
+        frontend && port != "" && $2 in backend {
+            if ($1 == "use_backend") print "ROUTE" port "\t" $0
+            if ($1 == "default_backend") print "DEFAULT" port "\t" $0
+        }
+    ' "$config" "$config"
+}
+
+entry_legacy_lines() {
+    awk -F '\t' -v kind="$1" '$1 == kind { sub(/^[^\t]*\t/, ""); print }'
+}
+
 gen_entry_haproxy() {   # → путь к новому конфигу; учитывает все EXIT
-    local cfg loc first="" n hosts b
+    local cfg loc first="" n hosts b legacy legacy_exits default_tls default_http
     # shellcheck disable=SC1090
     [ -f "$ENTRY_DIR/haproxy.opts" ] && . "$ENTRY_DIR/haproxy.opts"
     b="${BIND_IP:-*}"
-    cfg=$(mktemp)
+    legacy=$(entry_legacy_parts) || return 1
+    legacy_exits=$(entry_legacy_lines EXIT <<< "$legacy")
+    default_tls=$(entry_legacy_lines DEFAULT443 <<< "$legacy")
+    default_http=$(entry_legacy_lines DEFAULT80 <<< "$legacy")
+    if [ -n "$legacy_exits" ]; then
+        warn "Сохраняю EXIT без .env: $(sed 's/^exit_//' <<< "$legacy_exits" | xargs)" >&2
+    fi
+    cfg=$(mktemp) || return 1
     n=$(loc_list | wc -l)
     {
         haproxy_head
         echo "frontend reality_in"
         echo "    bind ${b}:443"
-        if [ -n "${OLD_SNI:-}" ] || [ "$n" -gt 1 ]; then
+        if [ -n "${OLD_SNI:-}$legacy_exits" ] || [ "$n" -gt 1 ]; then
             echo "    tcp-request inspect-delay 5s"
             [ -n "${OLD_SNI:-}" ] && echo "    tcp-request content reject if { req.ssl_sni -i ${OLD_SNI} }"
             echo "    tcp-request content accept if { req.ssl_hello_type 1 }"
@@ -7024,7 +7109,12 @@ gen_entry_haproxy() {   # → путь к новому конфигу; учит�
             ( . "$ENTRY_DIR/$loc.env"; echo "    use_backend exit_${loc} if { req.ssl_sni -i ${SNI} }" )
             [ -z "$first" ] && first="$loc"
         done
-        echo "    default_backend exit_${first}"
+        entry_legacy_lines ROUTE443 <<< "$legacy"
+        if [ -n "$default_tls" ]; then
+            printf '%s\n' "${default_tls%%$'\n'*}"
+        elif [ -n "$first" ]; then
+            echo "    default_backend exit_${first}"
+        fi
         echo ""
         for loc in $(loc_list); do
             # shellcheck disable=SC1090
@@ -7052,7 +7142,12 @@ gen_entry_haproxy() {   # → путь к новому конфигу; учит�
             # shellcheck disable=SC1090
             ( . "$ENTRY_DIR/$loc.env"; echo "    use_backend acme_${loc} if { hdr(host),field(1,:) -i ${SNI} }" )
         done
-        echo "    default_backend acme_${first}"
+        entry_legacy_lines ROUTE80 <<< "$legacy"
+        if [ -n "$default_http" ]; then
+            printf '%s\n' "${default_http%%$'\n'*}"
+        elif [ -n "$first" ]; then
+            echo "    default_backend acme_${first}"
+        fi
         echo ""
         for loc in $(loc_list); do
             # shellcheck disable=SC1090
@@ -7080,6 +7175,7 @@ gen_entry_haproxy() {   # → путь к новому конфигу; учит�
               echo "    server ${loc} ${EXIT}:${PORT}${srcq} ${tls} sni str(acme)"
               echo "" )
         done
+        entry_legacy_lines BLOCK <<< "$legacy"
     } > "$cfg"
     echo "$cfg"
 }
@@ -7098,7 +7194,9 @@ add_gost_exit() {
         fi
         break
     done
-    [ -z "${idx:-}" ] && idx=$(loc_free_idx)
+    if [ -z "${idx:-}" ]; then
+        idx=$(loc_free_idx) || die "Не удалось выделить порты для новой EXIT"
+    fi
     echo "  Selfsteal-домен(ы) этой EXIT — по ним haproxy выбирает, куда слать."
     echo "  Несколько доменов вводятся через пробел."
     while true; do read -rep "  SNI: " sni; [ -n "$sni" ] && break; done
@@ -7209,15 +7307,18 @@ remove_gost_exit() {
         *)  stop_loc_units "$loc" ;;
     esac
     rm -f "$ENTRY_DIR/$loc.env"
-    if [ -z "$(rev_locs)" ] && [ -f /etc/systemd/system/gost-rev.service ]; then
+    local legacy
+    legacy=$(GEN_DROP="$loc" entry_legacy_parts) || die "Не удалось прочитать действующий конфиг HAProxy"
+    if [ -z "$(entry_legacy_lines EXIT <<< "$legacy")" ] && [ -z "$(rev_locs)" ] && [ -f /etc/systemd/system/gost-rev.service ]; then
         systemctl disable --now gost-rev gost-rev-restart.timer >/dev/null 2>&1
         rm -f /etc/systemd/system/gost-rev.service "$REV_CONF"
         systemctl daemon-reload
         info "Обратных EXIT не осталось — gost-rev остановлен"
     fi
     ok "EXIT $loc удалена"
-    if [ -n "$(loc_list)" ]; then
-        local cfg; cfg=$(gen_entry_haproxy); haproxy_apply "$cfg" "*"; rm -f "$cfg"
+    if [ -n "$(loc_list)$(entry_legacy_lines EXIT <<< "$legacy")" ]; then
+        local cfg; cfg=$(GEN_DROP="$loc" gen_entry_haproxy) || die "Не удалось собрать конфиг HAProxy"
+        haproxy_apply "$cfg" "*"; rm -f "$cfg"
     else
         warn "EXIT не осталось — haproxy не трогаю"
     fi
@@ -7267,7 +7368,7 @@ setup_gost_entry() {
     [ -n "$(rev_locs)" ] && install_restart_timer gost-rev-restart 30 "gost-rev.service"
     install_tun_check
 
-    local cfg; cfg=$(gen_entry_haproxy)
+    local cfg; cfg=$(gen_entry_haproxy) || die "Не удалось собрать конфиг HAProxy"
     haproxy_apply "$cfg" "${BIND_IP:-*}" reload; rm -f "$cfg"
     test_tls_locs
     if gost_present && [ -n "$(loc_list)" ] && [ "$(gost_locs | wc -l)" -lt "$(loc_list | wc -l)" ]; then
