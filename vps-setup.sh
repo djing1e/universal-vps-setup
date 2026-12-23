@@ -7668,7 +7668,7 @@ cleanup_gost() {   # убрать gost сразу, не дожидаясь ав�
 
 # ── Автоуборка gost после перехода на haproxy TLS ───────────────────
 install_gost_retire() {
-    local role="$1" timer tmp
+    local role="$1" timer tmp timer_state
     tmp=$(mktemp /usr/local/sbin/.gost-retire.XXXXXX) || return 1
     cat > "$tmp" << 'EOF'
 #!/bin/bash
@@ -7858,12 +7858,19 @@ EOF
         return 1
     fi
     [ "$role" = manual ] && return 0
+    # Считываем состояние до записи юнита: новый файл сам по себе будет disabled.
+    timer_state=$(systemctl is-enabled gost-retire.timer 2>/dev/null) || :
+    case "$timer_state" in
+        masked|masked-runtime)
+            warn "gost-retire замаскирован — сохраняю маску таймера"
+            return 0 ;;
+    esac
     # Старые таймеры могли поднять уже остановленные экземпляры.
     for timer in gost-restart gost-rev-restart; do
         [ -f "/etc/systemd/system/$timer.service" ] || continue
         sed -i -E '/^ExecStart=\/bin\/systemctl restart gost/s/ restart / try-restart /' "/etc/systemd/system/$timer.service" || return 1
     done
-    cat > /etc/systemd/system/gost-retire.service << EOF
+    cat > /etc/systemd/system/gost-retire.service << EOF || return 1
 [Unit]
 Description=Remove idle gost tunnels after the switch to HAProxy TLS
 
@@ -7871,7 +7878,7 @@ Description=Remove idle gost tunnels after the switch to HAProxy TLS
 Type=oneshot
 ExecStart=/usr/local/sbin/gost-retire.sh $role
 EOF
-    cat > /etc/systemd/system/gost-retire.timer << 'EOF'
+    cat > /etc/systemd/system/gost-retire.timer << 'EOF' || return 1
 [Unit]
 Description=Check whether gost is still needed
 
@@ -7882,8 +7889,12 @@ OnUnitInactiveSec=30min
 [Install]
 WantedBy=timers.target
 EOF
-    systemctl daemon-reload &&
-        systemctl enable --now gost-retire.timer >/dev/null || return 1
+    systemctl daemon-reload || return 1
+    if [ "$timer_state" = disabled ]; then
+        warn "gost-retire выключен — сохраняю это состояние (включить: systemctl enable --now gost-retire.timer)"
+        return 0
+    fi
+    systemctl enable --now gost-retire.timer >/dev/null || return 1
     ok "gost: первая проверка через час, затем каждые 30 минут. Журнал: journalctl -t gost-retire"
 }
 
