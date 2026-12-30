@@ -5971,6 +5971,23 @@ report_probe() {   # <ip> <port> <ждём: open|reach> <пояснение> [<s
 # ── Лимиты ядра: порты, очереди, conntrack, файлы, буферы ───────────
 # Префикс zz — файл применяется последним и не перебивается другими.
 # Буферы TCP — максимум 16 МБ: с 64 МБ gost/haproxy съедали гигабайты памяти ядра.
+reserve_ports() {
+    local key=net.ipv4.ip_local_reserved_ports
+    local conf=/etc/sysctl.d/99-zz-tunnel-ports.conf
+    local want=2222,8443,9443,10080-10088,10441-11304,21081-21089,21441-21449
+    local cur reserved tmp
+    cur=$(sysctl -n "$key" 2>/dev/null) || return 1
+    # Ядро возвращает объединённые диапазоны, включая прежние резервации.
+    sysctl -qw "$key=${cur:+$cur,}$want" 2>/dev/null || return 1
+    reserved=$(sysctl -n "$key" 2>/dev/null) || return 1
+    tmp=$(mktemp "${conf}.XXXXXX") || return 1
+    if ! printf '%s = %s\n' "$key" "$reserved" > "$tmp" ||
+        ! chmod 644 "$tmp" || ! mv -fT -- "$tmp" "$conf"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
 apply_sysctl() {
     modprobe nf_conntrack 2>/dev/null
     cat > /etc/sysctl.d/zz-haproxy-chain.conf << 'EOF'
@@ -5991,7 +6008,8 @@ net.core.wmem_max = 16777216
 net.ipv4.tcp_rmem = 4096 131072 16777216
 net.ipv4.tcp_wmem = 4096 65536 16777216
 EOF
-    sysctl --system >/dev/null 2>&1
+    sysctl -p /etc/sysctl.d/zz-haproxy-chain.conf >/dev/null 2>&1
+    reserve_ports || warn "Не удалось сохранить резервацию локальных портов"
     local pr; pr=$(sysctl -n net.ipv4.ip_local_port_range 2>/dev/null | tr -s '\t ' ' ')
     ok "sysctl: порты $pr, somaxconn $(sysctl -n net.core.somaxconn), буферы ≤16 МБ, conntrack_max $(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo '-')"
 }
@@ -6329,23 +6347,76 @@ EOF
 }
 
 haproxy_apply() {   # <файл нового конфига> <bind ip или *> [reload]
-    haproxy -c -f "$1" >/dev/null 2>&1 || { haproxy -c -f "$1"; die "Ошибка в конфиге haproxy ($1)"; }
-    [ -f /etc/haproxy/haproxy.cfg ] && cp /etc/haproxy/haproxy.cfg "/etc/haproxy/haproxy.cfg.bak.$(date +%s)"
-    install -m 644 "$1" /etc/haproxy/haproxy.cfg
+    local candidate="$1" config=/etc/haproxy/haproxy.cfg backup="" action=restart
+    local local_binds sockets busy missing i
+    haproxy -c -f "$candidate" >/dev/null 2>&1 ||
+        { haproxy -c -f "$candidate"; die "Ошибка в конфиге haproxy ($candidate)"; }
+    reserve_ports || warn "Не удалось сохранить резервацию локальных портов"
+    local_binds=$(awk '$1 == "bind" {
+        n = split($2, addresses, ",")
+        for (i = 1; i <= n; i++)
+            if (addresses[i] ~ /^127\.[0-9.]+:[0-9]+$/) print addresses[i]
+    }' "$candidate" | sort -u)
+    if [ -n "$local_binds" ]; then
+        # Один срок ожидания для всех портов. Существующие bind при reload уже слушаются.
+        for ((i = 0; i <= 30; i++)); do
+            sockets=$(ss -Htan) || die "Не удалось проверить локальные порты HAProxy"
+            busy=$(awk -v binds="$local_binds" '
+                BEGIN { n = split(binds, addresses); for (i = 1; i <= n; i++) wanted[addresses[i]] = 1 }
+                $1 == "LISTEN" { listening[$4] = 1; next }
+                { port = $4; sub(/^.*:/, "", port); used[port] = 1 }
+                END {
+                    for (addr in wanted) {
+                        port = addr; sub(/^.*:/, "", port)
+                        if (used[port] && !listening[addr]) print addr
+                    }
+                }
+            ' <<< "$sockets")
+            [ -z "$busy" ] && break
+            [ "$i" = 0 ] && info "Локальные порты заняты исходящими соединениями. Жду до 60 секунд: $(xargs <<< "$busy")"
+            [ "$i" = 30 ] || sleep 2
+        done
+        [ -z "$busy" ] || die "Локальные порты не освободились: $(xargs <<< "$busy"). Действующий конфиг сохранён"
+    fi
+    if [ -f "$config" ]; then
+        backup=$(mktemp "${config}.bak.XXXXXXXX") || die "Не удалось создать резервную копию HAProxy"
+        cp -p -- "$config" "$backup" || die "Не удалось сохранить резервную копию HAProxy"
+    fi
+    install -m 644 "$candidate" "$config" || die "Не удалось записать конфиг HAProxy"
     systemctl enable haproxy >/dev/null 2>&1
     if [ "${3:-}" = reload ] && systemctl is-active --quiet haproxy; then
         # reload: текущие клиенты доживают на старом процессе, новые идут по новому конфигу
-        systemctl reload haproxy
-    else
-        systemctl restart haproxy
+        action=reload
     fi
-    sleep 1
-    if ss -tlnp | grep -E "[:.]443 " | grep -q haproxy; then
-        ok "haproxy слушает ${2}:443 и ${2}:80"
-    else
-        ss -tlnp | grep -E ':(443|80) ' | sed 's/^/       /'
-        die "haproxy не слушает 443 — порт занят другим процессом?"
+    if systemctl "$action" haproxy; then
+        for ((i = 0; i < 10; i++)); do
+            sockets=$(ss -Htlnp) || break
+            missing=$(awk -v binds="$local_binds" '
+                $0 ~ /"haproxy"/ {
+                    listening[$4] = 1
+                    if ($4 ~ /:443$/) https = 1
+                    if ($4 ~ /:80$/) http = 1
+                }
+                END {
+                    if (!https) print ":443"
+                    if (!http) print ":80"
+                    n = split(binds, addresses)
+                    for (i = 1; i <= n; i++)
+                        if (!(addresses[i] in listening)) print addresses[i]
+                }
+            ' <<< "$sockets")
+            if [ -z "$missing" ]; then
+                ok "haproxy слушает ${2}:443 и ${2}:80; локальные bind проверены"
+                return 0
+            fi
+            sleep 1
+        done
+        [ -z "${missing:-}" ] || warn "HAProxy не слушает: $(xargs <<< "$missing")"
     fi
+    if [ -n "$backup" ] && cp -p -- "$backup" "$config"; then
+        warn "Прежний конфиг HAProxy восстановлен на диске"
+    fi
+    die "Конфиг HAProxy не подтверждён. Проверь журнал: journalctl -u haproxy -n 20"
 }
 
 setup_entry() {
